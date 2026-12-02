@@ -26,6 +26,7 @@ import {
   Calculator,
   MapPin,
   Key,
+  Sparkles,
 } from 'lucide-react';
 
 export default function AdminSidebar() {
@@ -44,6 +45,7 @@ export default function AdminSidebar() {
 
   const nav = [
     { label: 'Overview', href: '/admin', icon: LayoutDashboard },
+    { label: 'AI Studio', href: '/admin/ai', icon: Sparkles, badge: 'AI' },
     { label: 'Visual Page Builder', href: '/admin/pages/builder', icon: Layers },
     { label: 'All Pages', href: '/admin/pages', icon: Layers },
     { label: 'Services & Sub-Services', href: '/admin/services', icon: Cpu },
@@ -100,7 +102,18 @@ export default function AdminSidebar() {
                 }`}
               >
                 <Icon className="w-4 h-4" />
-                <span>{item.label}</span>
+                <span className="flex-1">{item.label}</span>
+                {'badge' in item && item.badge && (
+                  <span
+                    className={`px-1.5 py-0.5 rounded-md text-[9px] font-black uppercase tracking-wider ${
+                      isActive
+                        ? 'bg-white/20 text-white'
+                        : 'bg-gradient-to-r from-blue-600 to-purple-600 text-white'
+                    }`}
+                  >
+                    {item.badge}
+                  </span>
+                )}
               </Link>
             );
           })}

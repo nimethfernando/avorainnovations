@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useRef } from 'react';
+import React, { useState, useRef, useEffect } from 'react';
 import { useRouter } from 'next/navigation';
 import AdminHeader from '@/components/admin/AdminHeader';
 import { compressImage, formatBytes } from '@/lib/image-utils';
@@ -99,10 +99,67 @@ export default function CreateBlogPage() {
   const [customUrl, setCustomUrl] = useState('');
   const [showUrlInput, setShowUrlInput] = useState(false);
   const [uploadingCover, setUploadingCover] = useState(false);
+  const [generatingAiCover, setGeneratingAiCover] = useState(false);
   const [uploadingBodyImage, setUploadingBodyImage] = useState(false);
   const [uploadNotice, setUploadNotice] = useState('');
   const [uploadProgress, setUploadProgress] = useState('');
   const [saving, setSaving] = useState(false);
+
+  // Pre-fill cover image if navigated from AI Studio ("Use in New Blog")
+  useEffect(() => {
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const prefillCover = params.get('coverImage');
+      if (prefillCover) {
+        setFormData((prev) => ({ ...prev, coverImage: prefillCover }));
+        setUploadNotice('AI-generated cover image attached from AI Studio ✓');
+      }
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const handleGenerateAiCover = async () => {
+    const baseTopic =
+      formData.title.trim() ||
+      window.prompt('Describe the cover image you want AI to generate:')?.trim() ||
+      '';
+    if (!baseTopic) return;
+
+    setGeneratingAiCover(true);
+    setUploadNotice('');
+    setUploadProgress('Generating 16:9 cover image with AI...');
+    try {
+      const res = await fetch('/api/admin/ai/generate-image', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          prompt: `Editorial 16:9 technology blog hero cover image representing: ${baseTopic}. Clean modern dark cobalt aesthetic, ultra sharp, no embedded text.`,
+          aspectRatio: '16:9',
+          style: 'Modern Tech Editorial',
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        if (data?.needsSetup) {
+          if (confirm('No AI API key configured yet. Go to AI Setup to connect Gemini or OpenAI now?')) {
+            router.push('/admin/ai/setup');
+          }
+          return;
+        }
+        throw new Error(data?.error || 'AI image generation failed');
+      }
+      if (data?.image?.url) {
+        setFormData((prev) => ({ ...prev, coverImage: data.image.url }));
+        setUploadNotice(`AI cover image generated (${data.modelUsed || 'AI'}) & saved to Media Library ✓`);
+      }
+    } catch (err: any) {
+      alert(err?.message || 'Failed to generate AI cover image.');
+    } finally {
+      setGeneratingAiCover(false);
+      setUploadProgress('');
+    }
+  };
 
   // Handle Cover Image Upload with Automatic Client-Side Compression
   const handleCoverUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -233,12 +290,22 @@ export default function CreateBlogPage() {
       <AdminHeader title="Write New Engineering Article" />
 
       <div className="p-8 max-w-4xl space-y-6">
-        <Link
-          href="/admin/blogs"
-          className="text-xs font-semibold text-slate-500 hover:text-blue-500 inline-flex items-center gap-1"
-        >
-          <ArrowLeft className="w-3.5 h-3.5" /> Back to Articles
-        </Link>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <Link
+            href="/admin/blogs"
+            className="text-xs font-semibold text-slate-500 hover:text-blue-500 inline-flex items-center gap-1"
+          >
+            <ArrowLeft className="w-3.5 h-3.5" /> Back to Articles
+          </Link>
+
+          <Link
+            href="/admin/ai"
+            className="px-3.5 py-2 rounded-xl bg-gradient-to-r from-indigo-600 to-purple-600 hover:from-indigo-700 hover:to-purple-700 text-white font-bold text-xs shadow-sm inline-flex items-center gap-1.5 transition-all"
+          >
+            <Sparkles className="w-3.5 h-3.5" />
+            <span>Generate Entire Blog with AI Studio</span>
+          </Link>
+        </div>
 
         <form onSubmit={handleSubmit} className="p-8 rounded-3xl bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-6">
           {/* Article Title */}
@@ -307,7 +374,7 @@ export default function CreateBlogPage() {
                   </div>
                 </div>
 
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <input
                     type="file"
                     ref={coverFileInputRef}
@@ -317,12 +384,21 @@ export default function CreateBlogPage() {
                   />
                   <button
                     type="button"
-                    disabled={uploadingCover}
+                    disabled={uploadingCover || generatingAiCover}
                     onClick={() => coverFileInputRef.current?.click()}
-                    className="px-3.5 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer"
+                    className="px-3.5 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
                   >
                     {uploadingCover ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Upload className="w-3.5 h-3.5" />}
                     <span>Upload Replacement Image</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={uploadingCover || generatingAiCover}
+                    onClick={handleGenerateAiCover}
+                    className="px-3.5 py-2 rounded-xl bg-purple-600 hover:bg-purple-700 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
+                  >
+                    {generatingAiCover ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
+                    <span>Regenerate with AI</span>
                   </button>
                   <button
                     type="button"
@@ -348,7 +424,7 @@ export default function CreateBlogPage() {
                   </p>
                 </div>
 
-                <div className="flex items-center justify-center gap-3 pt-1">
+                <div className="flex flex-wrap items-center justify-center gap-3 pt-1">
                   <input
                     type="file"
                     ref={coverFileInputRef}
@@ -358,12 +434,21 @@ export default function CreateBlogPage() {
                   />
                   <button
                     type="button"
-                    disabled={uploadingCover}
+                    disabled={uploadingCover || generatingAiCover}
                     onClick={() => coverFileInputRef.current?.click()}
-                    className="px-4 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold flex items-center gap-2 shadow-sm transition-all cursor-pointer"
+                    className="px-4 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold flex items-center gap-2 shadow-sm transition-all cursor-pointer disabled:opacity-50"
                   >
                     {uploadingCover ? <Loader2 className="w-4 h-4 animate-spin" /> : <Upload className="w-4 h-4" />}
                     <span>Upload Image from Device</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={uploadingCover || generatingAiCover}
+                    onClick={handleGenerateAiCover}
+                    className="px-4 py-2.5 rounded-xl bg-gradient-to-r from-indigo-600 to-purple-600 hover:from-indigo-700 hover:to-purple-700 text-white text-xs font-bold flex items-center gap-2 shadow-sm transition-all cursor-pointer disabled:opacity-50"
+                  >
+                    {generatingAiCover ? <Loader2 className="w-4 h-4 animate-spin" /> : <Sparkles className="w-4 h-4" />}
+                    <span>Generate Cover with AI</span>
                   </button>
                   <button
                     type="button"

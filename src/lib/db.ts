@@ -108,6 +108,7 @@ export const DEFAULT_SEO = {
 import { CostCalculatorConfig, DEFAULT_COST_CONFIG } from './calculator-types';
 export type { CostCalculatorConfig, CostPlatformConfig, CostScaleConfig, CostFeatureConfig } from './calculator-types';
 export { DEFAULT_COST_CONFIG } from './calculator-types';
+import type { AIConfig, AIChatSession } from './ai-types';
 
 interface StorageData {
   adminUsers: any[];
@@ -132,6 +133,8 @@ interface StorageData {
   locations?: CompanyLocation[];
   leadership?: LeadershipMember[];
   resetTokens?: Array<{ email: string; token: string; expiresAt: number; used: boolean }>;
+  aiConfig?: AIConfig | null;
+  aiChatSessions?: AIChatSession[];
 }
 
 const STORAGE_FILE = path.join(process.cwd(), '.local_db.json');
@@ -2127,6 +2130,130 @@ export const db = {
     store.costCalculator = configData;
     saveLocalStore(store);
     return store.costCalculator;
+  },
+
+  // --- AI Studio Configuration (Admin-only, encrypted API key stored in avora_cms_content) ---
+  async getAIConfig(): Promise<AIConfig | null> {
+    const rows = await queryDb<any>(
+      "SELECT data FROM avora_cms_content WHERE type = 'ai_config' AND id = 'ai-studio-config' LIMIT 1"
+    );
+    if (rows !== null) {
+      if (rows.length > 0) {
+        try {
+          return JSON.parse(rows[0].data) as AIConfig;
+        } catch (e) {
+          console.error('[DB] Error parsing AI config:', e);
+        }
+      }
+      return null;
+    }
+    const store = loadLocalStore();
+    return store.aiConfig || null;
+  },
+
+  async saveAIConfig(config: AIConfig): Promise<AIConfig> {
+    await queryDb(
+      `
+      INSERT INTO avora_cms_content (id, type, slug, data)
+      VALUES ('ai-studio-config', 'ai_config', 'ai_studio_config', ?)
+      ON DUPLICATE KEY UPDATE data = VALUES(data), updatedAt = NOW()
+    `,
+      [JSON.stringify(config)]
+    );
+
+    const store = loadLocalStore();
+    store.aiConfig = config;
+    saveLocalStore(store);
+    return config;
+  },
+
+  async deleteAIConfig(): Promise<boolean> {
+    await queryDb("DELETE FROM avora_cms_content WHERE type = 'ai_config' AND id = 'ai-studio-config'");
+    const store = loadLocalStore();
+    store.aiConfig = null;
+    saveLocalStore(store);
+    return true;
+  },
+
+  // --- AI Studio Chat Sessions & History (Admin-only) ---
+  async getAllAIChatSessions(): Promise<AIChatSession[]> {
+    const rows = await queryDb<any>(
+      "SELECT data FROM avora_cms_content WHERE type = 'ai_chat_session' ORDER BY updatedAt DESC"
+    );
+    if (rows !== null) {
+      const parsed: AIChatSession[] = [];
+      for (const r of rows) {
+        try {
+          parsed.push(JSON.parse(r.data));
+        } catch (e) {
+          console.error('[DB] Error parsing AI chat session:', e);
+        }
+      }
+      return parsed.sort(
+        (a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()
+      );
+    }
+    const store = loadLocalStore();
+    const list = store.aiChatSessions || [];
+    return [...list].sort(
+      (a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()
+    );
+  },
+
+  async getAIChatSessionById(id: string): Promise<AIChatSession | null> {
+    const rows = await queryDb<any>(
+      "SELECT data FROM avora_cms_content WHERE type = 'ai_chat_session' AND id = ? LIMIT 1",
+      [id]
+    );
+    if (rows !== null) {
+      if (rows.length > 0) {
+        try {
+          return JSON.parse(rows[0].data) as AIChatSession;
+        } catch (e) {
+          console.error('[DB] Error parsing AI chat session by ID:', e);
+        }
+      }
+      return null;
+    }
+    const store = loadLocalStore();
+    return (store.aiChatSessions || []).find((s) => s.id === id) || null;
+  },
+
+  async saveAIChatSession(session: AIChatSession): Promise<AIChatSession> {
+    const updatedSession: AIChatSession = {
+      ...session,
+      updatedAt: session.updatedAt || new Date().toISOString(),
+    };
+
+    await queryDb(
+      `
+      INSERT INTO avora_cms_content (id, type, slug, data)
+      VALUES (?, 'ai_chat_session', ?, ?)
+      ON DUPLICATE KEY UPDATE data = VALUES(data), updatedAt = NOW()
+    `,
+      [updatedSession.id, updatedSession.id, JSON.stringify(updatedSession)]
+    );
+
+    const store = loadLocalStore();
+    if (!store.aiChatSessions) store.aiChatSessions = [];
+    const idx = store.aiChatSessions.findIndex((s) => s.id === updatedSession.id);
+    if (idx !== -1) {
+      store.aiChatSessions[idx] = updatedSession;
+    } else {
+      store.aiChatSessions.unshift(updatedSession);
+    }
+    saveLocalStore(store);
+    return updatedSession;
+  },
+
+  async deleteAIChatSession(id: string): Promise<boolean> {
+    await queryDb("DELETE FROM avora_cms_content WHERE type = 'ai_chat_session' AND id = ?", [id]);
+    const store = loadLocalStore();
+    if (store.aiChatSessions) {
+      store.aiChatSessions = store.aiChatSessions.filter((s) => s.id !== id);
+      saveLocalStore(store);
+    }
+    return true;
   },
 };
 

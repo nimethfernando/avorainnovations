@@ -130,6 +130,13 @@ export default function AdminDashboardPage() {
 
           <div className="flex flex-wrap items-center gap-3">
             <Link
+              href="/admin/ai"
+              className="px-5 py-2.5 rounded-xl bg-gradient-to-r from-indigo-600 to-purple-600 hover:from-indigo-700 hover:to-purple-700 text-white font-bold text-xs shadow-lg shadow-purple-500/20 transition-all flex items-center gap-2"
+            >
+              <Sparkles className="w-4 h-4" />
+              <span>AI Studio (Blogs &amp; Images)</span>
+            </Link>
+            <Link
               href="/admin/pages/builder"
               className="px-5 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs shadow-lg transition-all flex items-center gap-2"
             >

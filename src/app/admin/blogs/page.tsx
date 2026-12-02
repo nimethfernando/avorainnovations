@@ -3,7 +3,7 @@
 import React, { useState, useEffect } from 'react';
 import Link from 'next/link';
 import AdminHeader from '@/components/admin/AdminHeader';
-import { Plus, Edit3, Trash2, ExternalLink, FileText, Image as ImageIcon } from 'lucide-react';
+import { Plus, Edit3, Trash2, ExternalLink, FileText, Image as ImageIcon, Sparkles } from 'lucide-react';
 import { formatDate } from '@/lib/utils';
 
 export default function AdminBlogsPage() {
@@ -48,13 +48,22 @@ export default function AdminBlogsPage() {
             </p>
           </div>
 
-          <Link
-            href="/admin/blogs/create"
-            className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs shadow-md transition-all flex items-center gap-1.5"
-          >
-            <Plus className="w-4 h-4" />
-            <span>Write New Article</span>
-          </Link>
+          <div className="flex flex-wrap items-center gap-2.5">
+            <Link
+              href="/admin/ai"
+              className="px-4 py-2 rounded-xl bg-gradient-to-r from-indigo-600 to-purple-600 hover:from-indigo-700 hover:to-purple-700 text-white font-bold text-xs shadow-md transition-all flex items-center gap-1.5"
+            >
+              <Sparkles className="w-4 h-4" />
+              <span>Generate with AI</span>
+            </Link>
+            <Link
+              href="/admin/blogs/create"
+              className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs shadow-md transition-all flex items-center gap-1.5"
+            >
+              <Plus className="w-4 h-4" />
+              <span>Write New Article</span>
+            </Link>
+          </div>
         </div>
 
         <div className="rounded-3xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 p-6 shadow-sm overflow-hidden">
