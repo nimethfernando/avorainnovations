@@ -19,7 +19,7 @@ function toSummary(s: AIChatSession): AIChatSessionSummary {
   return {
     id: s.id,
     title: s.title || 'New AI Session',
-    provider: s.provider,
+    provider: s.provider, 
     model: s.model,
     messageCount: msgs.length,
     lastMessagePreview: lastPreview.slice(0, 110),
