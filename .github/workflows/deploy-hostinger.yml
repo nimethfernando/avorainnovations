@@ -1,0 +1,85 @@
+name: Auto-Deploy to Hostinger
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: hostinger-deploy-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Deploy Next.js App to Hostinger
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check Hostinger secrets
+        id: check-secrets
+        env:
+          HOSTINGER_API_TOKEN: ${{ secrets.HOSTINGER_API_TOKEN }}
+          HOSTINGER_DOMAIN: ${{ secrets.HOSTINGER_DOMAIN }}
+        run: |
+          if [ -z "$HOSTINGER_API_TOKEN" ] || [ -z "$HOSTINGER_DOMAIN" ]; then
+            echo "::notice::Skipping Hostinger deployment because HOSTINGER_API_TOKEN or HOSTINGER_DOMAIN secret is not configured yet in GitHub Settings → Secrets and variables → Actions."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Stage clean Next.js source for Hostinger Linux
+        if: steps.check-secrets.outputs.ready == 'true'
+        run: |
+          rm -rf hostinger-stage
+          mkdir -p hostinger-stage
+
+          # Copy required application directories
+          cp -r src hostinger-stage/src
+          cp -r public hostinger-stage/public
+          cp -r prisma hostinger-stage/prisma
+
+          # Copy required configuration files (excluding Windows package-lock.json, .env, .local_db.json, server.js)
+          for file in package.json next.config.mjs tsconfig.json postcss.config.mjs prisma.config.ts eslint.config.mjs; do
+            if [ -f "$file" ]; then
+              cp "$file" "hostinger-stage/$file"
+            fi
+          done
+
+          # Safety check: ensure secrets / lockfile / build caches are never uploaded
+          rm -rf hostinger-stage/.env \
+                 hostinger-stage/.env.local \
+                 hostinger-stage/.local_db.json \
+                 hostinger-stage/package-lock.json \
+                 hostinger-stage/server.js \
+                 hostinger-stage/node_modules \
+                 hostinger-stage/.next
+
+          echo "Staged files for Hostinger:"
+          ls -la hostinger-stage
+
+      - name: Install official Hostinger CLI
+        if: steps.check-secrets.outputs.ready == 'true'
+        run: |
+          curl -fsSL https://github.com/hostinger/api-cli/releases/latest/download/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          echo "/usr/local/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.local/bin:/usr/local/bin:$PATH"
+          hostinger version
+
+      - name: Deploy to Hostinger Managed Node.js App
+        if: steps.check-secrets.outputs.ready == 'true'
+        env:
+          HOSTINGER_API_TOKEN: ${{ secrets.HOSTINGER_API_TOKEN }}
+          HOSTINGER_DOMAIN: ${{ secrets.HOSTINGER_DOMAIN }}
+        run: |
+          hostinger up ./hostinger-stage \
+            --domain "$HOSTINGER_DOMAIN" \
+            --type nodejs \
+            --node-version 22 \
+            --yes \
+            --no-input
