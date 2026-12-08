@@ -158,26 +158,38 @@ export async function testAndDiscoverModels(
         }
       }
 
-      // Sort preferred Gemini models to the top
+      // Sort preferred active Gemini models to the top, deprioritizing retired/legacy variants
       const scoreText = (id: string) => {
-        if (id === 'gemini-2.5-flash') return 100;
-        if (id === 'gemini-2.5-pro') return 95;
-        if (id.includes('gemini-3') && id.includes('flash')) return 92;
-        if (id.includes('gemini-4')) return 96;
-        if (id === 'gemini-2.0-flash') return 85;
-        if (id.includes('flash')) return 75;
-        if (id.includes('pro')) return 70;
-        return 50;
+        const l = id.toLowerCase();
+        if (l.includes('argon') || l.includes('1.0') || l.includes('1.5')) return 10;
+        if (l === 'gemini-4-carbon') return 120;
+        if (l === 'gemini-4-neon') return 115;
+        if (l === 'gemini-4-hydrogen') return 112;
+        if (l.startsWith('gemini-4')) return 108;
+        if (l === 'gemini-3.8-flash') return 105;
+        if (l === 'gemini-3.7-flash') return 102;
+        if (l === 'gemini-3.6-flash') return 100;
+        if (l.includes('gemini-3') && l.includes('flash')) return 98;
+        if (l.includes('gemini-3')) return 95;
+        if (l === 'gemini-2.5-flash') return 90;
+        if (l === 'gemini-2.5-pro') return 88;
+        if (l === 'gemini-2.0-flash') return 70;
+        if (l.includes('flash')) return 65;
+        if (l.includes('pro')) return 60;
+        return 45;
       };
       textModels.sort((a, b) => scoreText(b.id) - scoreText(a.id));
 
       const scoreImage = (id: string) => {
-        if (id === 'gemini-2.5-flash-image') return 100;
-        if (id.includes('gemini-3') && id.includes('image')) return 98;
-        if (id.includes('flash-image')) return 92;
-        if (id.includes('image-generation')) return 88;
-        if (id.includes('imagen-4')) return 85;
-        if (id.includes('imagen-3')) return 80;
+        const l = id.toLowerCase();
+        if (l.includes('nano-banana')) return 115;
+        if (l.includes('gemini-4') && l.includes('image')) return 112;
+        if (l.includes('gemini-3') && l.includes('image')) return 108;
+        if (l === 'gemini-2.5-flash-image') return 100;
+        if (l.includes('flash-image')) return 95;
+        if (l.includes('image-generation')) return 85;
+        if (l.includes('imagen-4')) return 80;
+        if (l.includes('imagen-3')) return 75;
         return 60;
       };
       imageModels.sort((a, b) => scoreImage(b.id) - scoreImage(a.id));
@@ -326,6 +338,30 @@ export async function testAndDiscoverModels(
 }
 
 /**
+ * Extracts a recommended replacement model ID if Google's error text says e.g.
+ * "Please update your code to use models/gemini-4-carbon".
+ */
+function extractSuggestedGeminiModel(errorMessage: string): string | null {
+  if (!errorMessage) return null;
+  const match = errorMessage.match(/use\s+(?:models\/)?(gemini-[a-zA-Z0-9._-]+|imagen-[a-zA-Z0-9._-]+)/i);
+  return match?.[1]?.replace(/[.,;:]+$/, '') || null;
+}
+
+function isGeminiModelUnavailableError(status: number, errorMessage: string): boolean {
+  if (status === 404) return true;
+  const lower = (errorMessage || '').toLowerCase();
+  return (
+    lower.includes('no longer available') ||
+    lower.includes('not found') ||
+    lower.includes('deprecated') ||
+    lower.includes('retired') ||
+    lower.includes('not supported for generatecontent') ||
+    lower.includes('not supported for predict') ||
+    lower.includes('update your code to use')
+  );
+}
+
+/**
  * Low-level unified text completion call across Gemini, OpenAI, OpenRouter, and Custom providers.
  */
 async function callTextLLM(params: {
@@ -374,14 +410,61 @@ async function callTextLLM(params: {
       return { ok: res.ok, status: res.status, data, targetModel };
     };
 
+    const tried = new Set<string>([model]);
     let result = await callGeminiModel(model);
+    let errMsg = String(result.data?.error?.message || '');
 
-    // Smart auto-fallback if the configured model ID was retired or unavailable (404)
-    if (!result.ok && result.status === 404) {
+    // Smart self-healing fallback loop whenever a Gemini model is retired/unavailable
+    if (!result.ok && isGeminiModelUnavailableError(result.status, errMsg)) {
+      const queue: string[] = [];
+      const enqueue = (candidate?: string | null) => {
+        if (!candidate) return;
+        const clean = candidate.replace(/^models\//, '').trim();
+        if (clean && !tried.has(clean) && !queue.includes(clean)) {
+          queue.push(clean);
+        }
+      };
+
+      // 1. Prioritize Google's own suggested replacement from the error text (e.g. models/gemini-4-carbon)
+      enqueue(extractSuggestedGeminiModel(errMsg));
+
+      // 2. Discover active models available to this API key
       const discovered = await testAndDiscoverModels('gemini', apiKey);
-      const fallbackModel = discovered.textModels.find((m) => m.id !== model)?.id;
-      if (fallbackModel) {
-        result = await callGeminiModel(fallbackModel);
+      for (const m of discovered.textModels) {
+        enqueue(m.id);
+      }
+
+      // 3. Curated active fallbacks
+      for (const fallback of [
+        'gemini-4-carbon',
+        'gemini-4-neon',
+        'gemini-4-hydrogen',
+        'gemini-3.8-flash',
+        'gemini-3.7-flash',
+        'gemini-2.5-flash',
+      ]) {
+        enqueue(fallback);
+      }
+
+      let attempts = 0;
+      while (queue.length > 0 && attempts < 6) {
+        const nextModel = queue.shift()!;
+        if (tried.has(nextModel)) continue;
+        tried.add(nextModel);
+        attempts++;
+
+        result = await callGeminiModel(nextModel);
+        if (result.ok) break;
+
+        errMsg = String(result.data?.error?.message || '');
+        if (!isGeminiModelUnavailableError(result.status, errMsg)) {
+          break;
+        }
+        // If this error also suggests a specific replacement model, try it next!
+        const hinted = extractSuggestedGeminiModel(errMsg);
+        if (hinted && !tried.has(hinted)) {
+          queue.unshift(hinted);
+        }
       }
     }
 
@@ -926,9 +1009,19 @@ export async function generateAndSaveImage(
       return null;
     };
 
-    // Try configured model first, then dynamically discovered Gemini image models as fallback
-    const candidates = [configuredImageModel];
+    // Try configured model first, then dynamically walk Google-suggested + discovered active image models
+    const triedImg = new Set<string>();
+    const imgQueue: string[] = [configuredImageModel];
     let lastError: Error | null = null;
+    let discoveredLoaded = false;
+
+    const enqueueImg = (candidate?: string | null, front = false) => {
+      if (!candidate) return;
+      const clean = candidate.replace(/^models\//, '').trim();
+      if (!clean || triedImg.has(clean) || imgQueue.includes(clean)) return;
+      if (front) imgQueue.unshift(clean);
+      else imgQueue.push(clean);
+    };
 
     const tryCandidate = async (m: string) => {
       const out = await attemptGeminiImageModel(m);
@@ -954,31 +1047,42 @@ export async function generateAndSaveImage(
       return null;
     };
 
-    try {
-      const first = await tryCandidate(candidates[0]);
-      if (first) return first;
-    } catch (err: any) {
-      lastError = err;
-    }
+    let attempts = 0;
+    while (imgQueue.length > 0 && attempts < 6) {
+      const candidate = imgQueue.shift()!;
+      if (triedImg.has(candidate)) continue;
+      triedImg.add(candidate);
+      attempts++;
 
-    // Discover active image models for this API key and try up to 2 fallbacks
-    const discovered = await testAndDiscoverModels('gemini', apiKey);
-    const fallbackModels = discovered.imageModels
-      .map((m) => m.id)
-      .filter((id) => !candidates.includes(id));
-
-    for (const fallback of fallbackModels.slice(0, 2)) {
       try {
-        const res = await tryCandidate(fallback);
+        const res = await tryCandidate(candidate);
         if (res) return res;
       } catch (err: any) {
         lastError = err;
+        const hinted = extractSuggestedGeminiModel(err?.message || '');
+        if (hinted) enqueueImg(hinted, true);
+      }
+
+      if (!discoveredLoaded) {
+        discoveredLoaded = true;
+        const discovered = await testAndDiscoverModels('gemini', apiKey);
+        for (const m of discovered.imageModels) {
+          enqueueImg(m.id);
+        }
+        for (const fallback of [
+          'gemini-3.1-flash-image-preview',
+          'gemini-2.5-flash-image',
+          'gemini-2.0-flash-exp-image-generation',
+          'imagen-3.0-generate-002',
+        ]) {
+          enqueueImg(fallback);
+        }
       }
     }
 
     throw new Error(
       lastError?.message ||
-        'Gemini image generation did not return an image. Check that your Gemini API key has an active image generation model enabled (e.g. gemini-2.5-flash-image) in AI Setup.'
+        'Gemini image generation did not return an image. Check that your Gemini API key has an active image generation model enabled in AI Setup.'
     );
   }
 

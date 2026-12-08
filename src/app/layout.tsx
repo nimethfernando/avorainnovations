@@ -4,9 +4,7 @@ import Script from 'next/script';
 import './globals.css';
 import { ThemeProvider } from '@/context/ThemeContext';
 import { I18nProvider } from '@/context/I18nContext';
-import Header from '@/components/layout/Header';
-import Footer from '@/components/layout/Footer';
-import FloatingContactWidget from '@/components/common/FloatingContactWidget';
+import SiteChrome from '@/components/layout/SiteChrome';
 import GoogleTranslateSync from '@/components/common/GoogleTranslateSync';
 import { constructMetadata, generateOrganizationSchema } from '@/lib/seo';
 
@@ -108,12 +106,7 @@ export default function RootLayout({
         <ThemeProvider>
           <I18nProvider>
             <GoogleTranslateSync />
-            <Header />
-            <main className="flex-grow pt-20 sm:pt-24">
-              {children}
-            </main>
-            <FloatingContactWidget />
-            <Footer />
+            <SiteChrome>{children}</SiteChrome>
           </I18nProvider>
         </ThemeProvider>
 

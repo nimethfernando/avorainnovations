@@ -40,6 +40,18 @@ export async function POST(request: Request) {
       (m) => db.saveMedia(m)
     );
 
+    if (result.modelUsed && result.modelUsed !== config.imageModel) {
+      try {
+        await db.saveAIConfig({
+          ...config,
+          imageModel: result.modelUsed,
+          updatedAt: new Date().toISOString(),
+        });
+      } catch {
+        // non-fatal
+      }
+    }
+
     return NextResponse.json(
       {
         success: true,

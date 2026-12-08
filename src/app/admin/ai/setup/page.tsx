@@ -41,8 +41,8 @@ function AISetupContent() {
   const [apiKey, setApiKey] = useState('');
   const [showKey, setShowKey] = useState(false);
   const [customBaseUrl, setCustomBaseUrl] = useState('');
-  const [textModel, setTextModel] = useState('gemini-2.5-flash');
-  const [imageModel, setImageModel] = useState('gemini-2.5-flash-image');
+  const [textModel, setTextModel] = useState('gemini-4-carbon');
+  const [imageModel, setImageModel] = useState('gemini-3.1-flash-image-preview');
   const [useCustomTextModel, setUseCustomTextModel] = useState(false);
   const [useCustomImageModel, setUseCustomImageModel] = useState(false);
 

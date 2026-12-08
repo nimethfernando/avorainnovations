@@ -76,6 +76,10 @@ export async function POST(request: Request) {
 
     let assistantMessage: AIChatMessage;
 
+    let activeTextModel = config.textModel;
+    let activeImageModel = config.imageModel;
+    let configHealed = false;
+
     if (mode === 'blog') {
       const result = await generateBlogDraft(config, priorMessages, prompt, {
         category: options.category,
@@ -84,6 +88,11 @@ export async function POST(request: Request) {
         authorName: options.authorName,
         authorRole: options.authorRole,
       });
+
+      if (result.modelUsed && result.modelUsed !== activeTextModel) {
+        activeTextModel = result.modelUsed;
+        configHealed = true;
+      }
 
       let coverWarning = '';
       if (options.autoCoverImage && result.blogDraft.imagePrompt) {
@@ -95,6 +104,10 @@ export async function POST(request: Request) {
             (m) => db.saveMedia(m)
           );
           result.blogDraft.coverImage = imgRes.image.url;
+          if (imgRes.modelUsed && imgRes.modelUsed !== activeImageModel) {
+            activeImageModel = imgRes.modelUsed;
+            configHealed = true;
+          }
         } catch (imgErr: any) {
           console.warn('[API AI CHAT] Auto cover image failed (blog preserved):', imgErr);
           coverWarning = `\n\n*(Note: The blog article was generated successfully, but automatic cover image creation encountered an issue: ${imgErr?.message || 'Image model unavailable'}. You can retry generating a cover image below or upload one manually.)*`;
@@ -126,6 +139,11 @@ export async function POST(request: Request) {
         (m) => db.saveMedia(m)
       );
 
+      if (imgRes.modelUsed && imgRes.modelUsed !== activeImageModel) {
+        activeImageModel = imgRes.modelUsed;
+        configHealed = true;
+      }
+
       // If generated as a cover image for a specific blog draft in this session, attach it right away!
       if (attachToMessageId) {
         const target = priorMessages.find((m) => m.id === attachToMessageId);
@@ -152,6 +170,10 @@ export async function POST(request: Request) {
       }
     } else {
       const chatRes = await generateChatReply(config, priorMessages, prompt);
+      if (chatRes.modelUsed && chatRes.modelUsed !== activeTextModel) {
+        activeTextModel = chatRes.modelUsed;
+        configHealed = true;
+      }
       assistantMessage = {
         id: `msg-a-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
         role: 'assistant',
@@ -166,9 +188,23 @@ export async function POST(request: Request) {
       }
     }
 
+    // Persist auto-healed working model IDs so future requests skip deprecated models immediately
+    if (configHealed) {
+      try {
+        await db.saveAIConfig({
+          ...config,
+          textModel: activeTextModel,
+          imageModel: activeImageModel,
+          updatedAt: new Date().toISOString(),
+        });
+      } catch (healErr) {
+        console.warn('[API AI CHAT] Could not persist healed model selection:', healErr);
+      }
+    }
+
     session.messages = [...priorMessages, userMessage, assistantMessage];
     session.provider = config.provider;
-    session.model = assistantMessage.model || config.textModel;
+    session.model = assistantMessage.model || activeTextModel;
     session.updatedAt = new Date().toISOString();
 
     const savedSession = await db.saveAIChatSession(session);
@@ -177,6 +213,8 @@ export async function POST(request: Request) {
       session: savedSession,
       userMessage,
       assistantMessage,
+      activeTextModel,
+      activeImageModel,
     });
   } catch (error: any) {
     console.error('[API AI CHAT ERROR]:', error);

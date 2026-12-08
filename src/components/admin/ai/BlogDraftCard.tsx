@@ -443,7 +443,7 @@ export default function BlogDraftCard({
           </pre>
         ) : (
           <div className="space-y-3">
-            <h3 className="text-lg sm:text-xl font-black text-slate-900 dark:text-white leading-snug">
+            <h3 className="text-lg sm:text-2xl font-black text-slate-900 dark:text-white leading-snug">
               {activeDraft.title}
             </h3>
             <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
@@ -455,7 +455,7 @@ export default function BlogDraftCard({
                 {activeDraft.tags.map((tag, i) => (
                   <span
                     key={tag + i}
-                    className="px-2.5 py-0.5 rounded-lg bg-blue-50 dark:bg-blue-950/50 text-blue-600 dark:text-blue-400 text-[11px] font-semibold border border-blue-500/20"
+                    className="px-2.5 py-0.5 rounded-lg bg-blue-50 dark:bg-blue-950/50 text-blue-600 dark:text-blue-400 text-xs font-semibold border border-blue-500/20"
                   >
                     #{tag.replace(/^#/, '')}
                   </span>
@@ -463,10 +463,10 @@ export default function BlogDraftCard({
               </div>
             )}
 
-            <div className="relative pt-2 border-t border-slate-100 dark:border-slate-800">
+            <div className="relative pt-3 border-t border-slate-100 dark:border-slate-800">
               <div
-                className={`prose prose-sm dark:prose-invert max-w-none text-slate-700 dark:text-slate-300 leading-relaxed ${
-                  expanded ? '' : 'max-h-56 overflow-hidden'
+                className={`prose dark:prose-invert max-w-none text-sm text-slate-700 dark:text-slate-300 leading-relaxed ${
+                  expanded ? '' : 'max-h-64 overflow-hidden'
                 }`}
                 dangerouslySetInnerHTML={{ __html: activeDraft.content }}
               />
