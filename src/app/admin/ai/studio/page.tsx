@@ -6,6 +6,8 @@ import Link from 'next/link';
 import AdminHeader from '@/components/admin/AdminHeader';
 import BlogDraftCard from '@/components/admin/ai/BlogDraftCard';
 import GeneratedImageCard from '@/components/admin/ai/GeneratedImageCard';
+import StudioMediaModal from '@/components/admin/ai/StudioMediaModal';
+import { compressImage } from '@/lib/image-utils';
 import {
   AIChatMode,
   AIChatSession,
@@ -38,6 +40,9 @@ import {
   Clock,
   Wand2,
   ArrowDown,
+  Upload,
+  ImagePlus,
+  FolderOpen,
 } from 'lucide-react';
 
 const STARTER_PROMPTS: Array<{
@@ -110,6 +115,7 @@ export default function AdminAIStudioPage() {
   const router = useRouter();
   const messagesContainerRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const composerFileInputRef = useRef<HTMLInputElement>(null);
 
   const [bootstrapping, setBootstrapping] = useState(true);
   const [config, setConfig] = useState<SafeAIConfig | null>(null);
@@ -142,6 +148,11 @@ export default function AdminAIStudioPage() {
   // Image generation options
   const [aspectRatio, setAspectRatio] = useState<'16:9' | '1:1' | '4:3' | '9:16'>('16:9');
   const [imageStyle, setImageStyle] = useState('Modern Tech Editorial');
+
+  // Manual cover image upload / Media Library state
+  const [stagedCover, setStagedCover] = useState<{ url: string; label: string } | null>(null);
+  const [uploadingStagedCover, setUploadingStagedCover] = useState(false);
+  const [studioMediaOpen, setStudioMediaOpen] = useState(false);
 
   // Auto-collapse chat history drawer on narrower viewports on initial load
   useEffect(() => {
@@ -323,7 +334,9 @@ export default function AdminAIStudioPage() {
     setErrorBanner('');
     setSendingLabel(
       targetMode === 'blog'
-        ? autoCoverImage
+        ? stagedCover
+          ? 'Writing SEO blog post & attaching your uploaded cover image...'
+          : autoCoverImage
           ? 'Writing SEO blog post & generating 16:9 cover image...'
           : 'Writing full publication-ready blog post...'
         : targetMode === 'image'
@@ -347,7 +360,8 @@ export default function AdminAIStudioPage() {
                   category: blogCategory || undefined,
                   length: blogLength,
                   tone: blogTone,
-                  autoCoverImage,
+                  autoCoverImage: stagedCover ? false : autoCoverImage,
+                  customCoverImage: stagedCover?.url || undefined,
                   imageStyle,
                 }
               : targetMode === 'image'
@@ -368,6 +382,10 @@ export default function AdminAIStudioPage() {
         setErrorBanner(data?.error || 'AI generation failed. Please check your model settings.');
         if (!overridePrompt) setPrompt(text);
         return;
+      }
+
+      if (targetMode === 'blog' && stagedCover) {
+        setStagedCover(null);
       }
 
       if (data.session) {
@@ -471,6 +489,32 @@ export default function AdminAIStudioPage() {
         ...latestBlogMessage.blogDraft,
         coverImage: imageUrl,
       });
+    }
+  };
+
+  const handleUploadStagedCover = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setUploadingStagedCover(true);
+    setErrorBanner('');
+    try {
+      const { file: optimizedFile } = await compressImage(file, 1600, 1200, 0.85);
+      const formData = new FormData();
+      formData.append('file', optimizedFile);
+      formData.append('category', 'Blog Cover');
+
+      const res = await fetch('/api/admin/media', { method: 'POST', body: formData });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.url) {
+        throw new Error(data?.error || 'Failed to upload image');
+      }
+      setStagedCover({ url: data.url, label: file.name });
+      setAutoCoverImage(false);
+    } catch (err: any) {
+      setErrorBanner(err?.message || 'Image upload failed. Please try JPG, PNG, or WebP.');
+    } finally {
+      setUploadingStagedCover(false);
+      if (composerFileInputRef.current) composerFileInputRef.current.value = '';
     }
   };
 
@@ -1157,12 +1201,38 @@ export default function AdminAIStudioPage() {
                     <label className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-purple-500/10 border border-purple-500/20 text-purple-600 dark:text-purple-400 text-xs font-bold cursor-pointer select-none">
                       <input
                         type="checkbox"
-                        checked={autoCoverImage}
+                        checked={autoCoverImage && !stagedCover}
+                        disabled={!!stagedCover}
                         onChange={(e) => setAutoCoverImage(e.target.checked)}
-                        className="rounded text-purple-600 focus:ring-purple-500"
+                        className="rounded text-purple-600 focus:ring-purple-500 disabled:opacity-40"
                       />
-                      <span>Auto Cover Image</span>
+                      <span>{stagedCover ? 'Using Uploaded Cover' : 'Auto AI Cover'}</span>
                     </label>
+
+                    <button
+                      type="button"
+                      disabled={uploadingStagedCover}
+                      onClick={() => composerFileInputRef.current?.click()}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-blue-600/10 hover:bg-blue-600/20 border border-blue-500/25 text-blue-600 dark:text-blue-400 text-xs font-bold cursor-pointer transition-colors disabled:opacity-50"
+                      title="Upload your own cover image without AI image generation"
+                    >
+                      {uploadingStagedCover ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Upload className="w-3.5 h-3.5" />
+                      )}
+                      <span>Upload Cover</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setStudioMediaOpen(true)}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 hover:border-blue-500/50 text-slate-600 dark:text-slate-300 text-xs font-semibold cursor-pointer transition-colors"
+                      title="Pick an image from Media Library or paste URL"
+                    >
+                      <FolderOpen className="w-3.5 h-3.5 text-blue-500" />
+                      <span>Media</span>
+                    </button>
                   </div>
                 )}
 
@@ -1201,8 +1271,75 @@ export default function AdminAIStudioPage() {
                 )}
               </div>
 
+              {/* Attached / Uploaded Cover Image Preview Pill */}
+              {stagedCover && (
+                <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-2xl bg-blue-500/10 border border-blue-500/25">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <img
+                      src={stagedCover.url}
+                      alt={stagedCover.label}
+                      className="w-12 h-8 rounded-lg object-cover border border-blue-500/30 shrink-0 bg-slate-900"
+                    />
+                    <div className="min-w-0">
+                      <div className="text-xs font-bold text-blue-700 dark:text-blue-300 truncate">
+                        Uploaded Image Ready: {stagedCover.label}
+                      </div>
+                      <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                        Will attach automatically as cover image to your next generated blog (saved in Media Library).
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {latestBlogMessage && (
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          await handleAttachImageToLatestDraft(stagedCover.url);
+                          setStagedCover(null);
+                        }}
+                        className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold cursor-pointer transition-colors"
+                      >
+                        Apply to Latest Blog
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setStagedCover(null)}
+                      className="p-1.5 rounded-lg text-slate-400 hover:text-rose-500 hover:bg-rose-500/10 cursor-pointer"
+                      title="Remove attached image"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {/* Hidden file input for direct Studio image upload */}
+              <input
+                ref={composerFileInputRef}
+                type="file"
+                accept="image/*"
+                onChange={handleUploadStagedCover}
+                className="hidden"
+              />
+
               {/* Text Input & Send Button */}
-              <div className="flex items-end gap-2.5">
+              <div className="flex items-end gap-2">
+                <button
+                  type="button"
+                  disabled={uploadingStagedCover}
+                  onClick={() => setStudioMediaOpen(true)}
+                  className="shrink-0 h-[52px] w-[46px] rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 hover:border-blue-500/60 hover:text-blue-500 text-slate-500 dark:text-slate-300 flex items-center justify-center transition-colors cursor-pointer disabled:opacity-50"
+                  title="Upload an image or pick from Media Library"
+                >
+                  {uploadingStagedCover ? (
+                    <Loader2 className="w-4 h-4 animate-spin text-blue-500" />
+                  ) : (
+                    <ImagePlus className="w-4 h-4" />
+                  )}
+                </button>
+
                 <textarea
                   ref={textareaRef}
                   rows={2}
@@ -1259,6 +1396,17 @@ export default function AdminAIStudioPage() {
           </div>
         </div>
       </div>
+
+      <StudioMediaModal
+        open={studioMediaOpen}
+        onClose={() => setStudioMediaOpen(false)}
+        onSelectImage={(url, label) => {
+          setStagedCover({ url, label: label || 'Selected Image' });
+          setAutoCoverImage(false);
+        }}
+        title="Upload or Select Image for AI Content"
+        category="Blog Cover"
+      />
     </div>
   );
 }

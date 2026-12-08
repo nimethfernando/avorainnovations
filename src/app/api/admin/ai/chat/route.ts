@@ -95,7 +95,12 @@ export async function POST(request: Request) {
       }
 
       let coverWarning = '';
-      if (options.autoCoverImage && result.blogDraft.imagePrompt) {
+      const customCoverUrl =
+        typeof options.customCoverImage === 'string' ? options.customCoverImage.trim() : '';
+
+      if (customCoverUrl) {
+        result.blogDraft.coverImage = customCoverUrl;
+      } else if (options.autoCoverImage && result.blogDraft.imagePrompt) {
         try {
           const imgRes = await generateAndSaveImage(
             config,
@@ -110,7 +115,7 @@ export async function POST(request: Request) {
           }
         } catch (imgErr: any) {
           console.warn('[API AI CHAT] Auto cover image failed (blog preserved):', imgErr);
-          coverWarning = `\n\n*(Note: The blog article was generated successfully, but automatic cover image creation encountered an issue: ${imgErr?.message || 'Image model unavailable'}. You can retry generating a cover image below or upload one manually.)*`;
+          coverWarning = `\n\n*(Note: The blog article was generated successfully, but automatic cover image creation encountered an issue: ${imgErr?.message || 'Image model unavailable'}. You can upload an image or retry generating a cover image below.)*`;
         }
       }
 
