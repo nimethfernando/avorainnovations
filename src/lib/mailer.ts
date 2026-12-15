@@ -103,7 +103,7 @@ export function generateInquiryEmailHtml(inquiry: {
         </div>
       </div>
       <div style="background: #020617; padding: 16px; text-align: center; font-size: 12px; color: #64748b;">
-        © ${new Date().getFullYear()} AVORA Innovations Inc. Confidential Notification.
+        © 2027 AVORA Innovations Inc. Confidential Notification.
       </div>
     </div>
   `;
@@ -150,7 +150,7 @@ export function generatePasswordResetEmailHtml({
       </div>
 
       <div style="background: #020617; padding: 18px; text-align: center; font-size: 11px; color: #475569; border-top: 1px solid #1e293b;">
-        © ${new Date().getFullYear()} AVORA Innovations Inc. • High-Security Cryptographic Token
+        © 2027 AVORA Innovations Inc. • High-Security Cryptographic Token
       </div>
     </div>
   `;
@@ -208,7 +208,7 @@ export function generatePasswordResetOtpEmailHtml({
       </div>
 
       <div style="background: #020617; padding: 18px; text-align: center; font-size: 11px; color: #475569; border-top: 1px solid #1e293b;">
-        © ${new Date().getFullYear()} AVORA Innovations Inc. • One-Time Passcode Security
+        © 2027 AVORA Innovations Inc. • One-Time Passcode Security
       </div>
     </div>
   `;

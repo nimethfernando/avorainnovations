@@ -268,7 +268,7 @@ export default function Footer() {
         {/* Bottom Copyright & Social Icons */}
         <div className="pt-8 flex flex-col md:flex-row items-center justify-between gap-4 text-xs">
           <p className="text-slate-500 text-center md:text-left">
-            © {new Date().getFullYear()} <span className="notranslate font-semibold text-slate-400">AVORA Innovations Inc.</span> {t.common.allRightsReserved}
+            © 2027 <span className="notranslate font-semibold text-slate-400">AVORA Innovations Inc.</span> {t.common.allRightsReserved}
           </p>
 
           <div className="flex items-center gap-4 sm:gap-6 flex-wrap justify-center">
