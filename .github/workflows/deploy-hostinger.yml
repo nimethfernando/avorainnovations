@@ -62,24 +62,108 @@ jobs:
           echo "Staged files for Hostinger:"
           ls -la hostinger-stage
 
+      - name: Restore cached Hostinger CLI
+        id: cache-hostinger-cli
+        if: steps.check-secrets.outputs.ready == 'true'
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/bin/hostinger
+          key: hostinger-cli-linux-amd64-v9.8.3
+
       - name: Install official Hostinger CLI
         if: steps.check-secrets.outputs.ready == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          curl -fsSL https://github.com/hostinger/api-cli/releases/latest/download/install.sh | sh
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          echo "/usr/local/bin" >> "$GITHUB_PATH"
-          export PATH="$HOME/.local/bin:/usr/local/bin:$PATH"
-          hostinger version
+          INSTALL_DIR="$HOME/.local/bin"
+          mkdir -p "$INSTALL_DIR"
+          echo "$INSTALL_DIR" >> "$GITHUB_PATH"
+
+          if [ -x "$INSTALL_DIR/hostinger" ]; then
+            echo "Using cached Hostinger CLI binary"
+            "$INSTALL_DIR/hostinger" version
+            exit 0
+          fi
+
+          VERSION="9.8.3"
+          ARCHIVE="hostinger-${VERSION}-linux-amd64.tar.gz"
+          CHECKSUMS="hostinger-${VERSION}-checksums.sha256"
+          BASE_URL="https://github.com/hostinger/api-cli/releases/download/v${VERSION}"
+
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+
+          downloaded=false
+          for attempt in 1 2 3 4 5; do
+            echo "Attempt ${attempt}/5 to download Hostinger CLI v${VERSION}..."
+
+            # Method 1: GitHub CLI release download (uses authenticated runner token)
+            if command -v gh >/dev/null 2>&1; then
+              if gh release download "v${VERSION}" \
+                --repo hostinger/api-cli \
+                --pattern "$ARCHIVE" \
+                --pattern "$CHECKSUMS" \
+                --dir "$TMP_DIR" \
+                --clobber; then
+                downloaded=true
+                break
+              fi
+            fi
+
+            # Method 2: curl over HTTP/1.1 with full retry flags
+            if curl --http1.1 -fsSL --retry 5 --retry-delay 4 --retry-all-errors \
+                -o "$TMP_DIR/$ARCHIVE" "${BASE_URL}/${ARCHIVE}" && \
+               curl --http1.1 -fsSL --retry 5 --retry-delay 4 --retry-all-errors \
+                -o "$TMP_DIR/$CHECKSUMS" "${BASE_URL}/${CHECKSUMS}"; then
+              downloaded=true
+              break
+            fi
+
+            # Method 3: wget fallback
+            if command -v wget >/dev/null 2>&1; then
+              if wget -q --tries=5 --waitretry=4 -O "$TMP_DIR/$ARCHIVE" "${BASE_URL}/${ARCHIVE}" && \
+                 wget -q --tries=5 --waitretry=4 -O "$TMP_DIR/$CHECKSUMS" "${BASE_URL}/${CHECKSUMS}"; then
+                downloaded=true
+                break
+              fi
+            fi
+
+            sleep $((attempt * 4))
+          done
+
+          if [ "$downloaded" != "true" ]; then
+            echo "Error: Failed to download Hostinger CLI after 5 attempts." >&2
+            exit 1
+          fi
+
+          expected="$(awk -v name="$ARCHIVE" '$2 == name { print $1 }' "$TMP_DIR/$CHECKSUMS")"
+          actual="$(sha256sum "$TMP_DIR/$ARCHIVE" | cut -d ' ' -f 1)"
+          if [ -z "$expected" ] || [ "$expected" != "$actual" ]; then
+            echo "Checksum verification failed for $ARCHIVE" >&2
+            exit 1
+          fi
+
+          tar -xzf "$TMP_DIR/$ARCHIVE" -C "$TMP_DIR" hostinger
+          install -m 755 "$TMP_DIR/hostinger" "$INSTALL_DIR/hostinger"
+          "$INSTALL_DIR/hostinger" version
 
       - name: Deploy to Hostinger Managed Node.js App
         if: steps.check-secrets.outputs.ready == 'true'
         env:
           HOSTINGER_API_TOKEN: ${{ secrets.HOSTINGER_API_TOKEN }}
           HOSTINGER_DOMAIN: ${{ secrets.HOSTINGER_DOMAIN }}
+          DEPLOY_MESSAGE: ${{ github.event.head_commit.message }}
         run: |
+          export PATH="$HOME/.local/bin:$PATH"
+          MSG="$(printf '%s' "$DEPLOY_MESSAGE" | tr '\n' ' ' | cut -c1-120)"
+          if [ -z "$MSG" ]; then
+            MSG="GitHub Actions Auto-Deploy"
+          fi
+
           hostinger up ./hostinger-stage \
             --domain "$HOSTINGER_DOMAIN" \
             --type nodejs \
             --node-version 22 \
+            --message "$MSG" \
             --yes \
             --no-input
