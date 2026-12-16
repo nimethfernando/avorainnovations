@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server';
 import { requireAdmin } from '@/lib/admin-auth';
 import { db } from '@/lib/db';
-import { generateAndSaveImage } from '@/lib/ai-provider';
+import { generateAndSaveImage, resolveProviderQueue } from '@/lib/ai-provider';
 
 export const dynamic = 'force-dynamic';
 export const maxDuration = 60;
@@ -14,10 +14,10 @@ export async function POST(request: Request) {
 
   try {
     const config = await db.getAIConfig();
-    if (!config || !config.encryptedApiKey) {
+    if (!config || resolveProviderQueue(config).length === 0) {
       return NextResponse.json(
         {
-          error: 'No AI API key configured. Open AI Studio to add your Gemini or OpenAI API key first.',
+          error: 'No AI API key configured. Add an OpenAI or Gemini API key first.',
           needsSetup: true,
         },
         { status: 400 }
@@ -37,14 +37,21 @@ export async function POST(request: Request) {
         aspectRatio: body.aspectRatio || '16:9',
         style: body.style || 'Modern Tech Editorial',
       },
-      (m) => db.saveMedia(m)
+      (m) => db.saveMedia(m),
+      (blob) => db.saveMediaBlob(blob)
     );
 
-    if (result.modelUsed && result.modelUsed !== config.imageModel) {
+    const primaryProvider = config.primaryProvider || config.provider;
+    if (result.providerUsed === primaryProvider && result.modelUsed && result.modelUsed !== config.imageModel) {
       try {
+        const nextCreds = config.credentials ? { ...config.credentials } : undefined;
+        if (nextCreds?.[primaryProvider]) {
+          nextCreds[primaryProvider] = { ...nextCreds[primaryProvider]!, imageModel: result.modelUsed };
+        }
         await db.saveAIConfig({
           ...config,
           imageModel: result.modelUsed,
+          credentials: nextCreds,
           updatedAt: new Date().toISOString(),
         });
       } catch {

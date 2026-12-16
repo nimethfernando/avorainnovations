@@ -108,7 +108,7 @@ export const DEFAULT_SEO = {
 import { CostCalculatorConfig, DEFAULT_COST_CONFIG } from './calculator-types';
 export type { CostCalculatorConfig, CostPlatformConfig, CostScaleConfig, CostFeatureConfig } from './calculator-types';
 export { DEFAULT_COST_CONFIG } from './calculator-types';
-import type { AIConfig, AIChatSession } from './ai-types';
+import type { AIConfig, AIChatSession, AISchedulerConfig } from './ai-types';
 
 interface StorageData {
   adminUsers: any[];
@@ -135,6 +135,8 @@ interface StorageData {
   resetTokens?: Array<{ email: string; token: string; expiresAt: number; used: boolean }>;
   aiConfig?: AIConfig | null;
   aiChatSessions?: AIChatSession[];
+  mediaBlobs?: Array<{ id: string; name: string; mimeType: string; dataBase64: string; category?: string; createdAt: string }>;
+  aiScheduler?: AISchedulerConfig | null;
 }
 
 const STORAGE_FILE = path.join(process.cwd(), '.local_db.json');
@@ -1460,7 +1462,9 @@ export const db = {
     let coverImage = blogData.coverImage;
     if (!coverImage || (typeof coverImage === 'string' && coverImage.startsWith('data:') && coverImage.length <= 500)) {
       const master = BLOG_POSTS_DATA.find((p) => p.slug === blogData.slug);
-      coverImage = master ? master.coverImage : 'https://images.unsplash.com/photo-1555066931-4365d14bab8c?auto=format&fit=crop&w=1200&q=80';
+      coverImage = master
+        ? master.coverImage
+        : `/api/blog-banner?title=${encodeURIComponent(blogData.title || 'AVORA Engineering Insight')}&category=${encodeURIComponent(blogData.category || 'Engineering')}`;
     }
 
     const id = blogData.id || 'blog-' + Date.now();
@@ -2254,6 +2258,159 @@ export const db = {
       saveLocalStore(store);
     }
     return true;
+  },
+
+  async getUniqueBlogSlug(baseSlug: string, excludeId?: string): Promise<string> {
+    const cleanBase = (baseSlug || 'article').replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '') || 'article';
+    const existing = await this.getAllBlogs();
+    const taken = new Set(
+      existing
+        .filter((b: any) => !excludeId || b.id !== excludeId)
+        .map((b: any) => String(b.slug || '').toLowerCase())
+    );
+    if (!taken.has(cleanBase.toLowerCase())) return cleanBase;
+    let counter = 2;
+    while (taken.has(`${cleanBase}-${counter}`.toLowerCase())) {
+      counter += 1;
+    }
+    return `${cleanBase}-${counter}`;
+  },
+
+  // --- Permanent Media Blobs (stored in MariaDB so images survive Hostinger deployments) ---
+  async saveMediaBlob(blob: { id?: string; name: string; mimeType: string; dataBase64: string; category?: string }): Promise<string> {
+    const id = blob.id || `mblob-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const record = {
+      id,
+      name: blob.name || `${id}.png`,
+      mimeType: blob.mimeType || 'image/png',
+      dataBase64: blob.dataBase64,
+      category: blob.category || 'ai-generated',
+      createdAt: new Date().toISOString(),
+    };
+
+    await queryDb(
+      `
+      INSERT INTO avora_cms_content (id, type, slug, data)
+      VALUES (?, 'media_blob', ?, ?)
+      ON DUPLICATE KEY UPDATE data = VALUES(data), updatedAt = NOW()
+    `,
+      [id, id, JSON.stringify(record)]
+    );
+
+    const store = loadLocalStore();
+    if (!store.mediaBlobs) store.mediaBlobs = [];
+    const idx = store.mediaBlobs.findIndex((m) => m.id === id);
+    if (idx !== -1) store.mediaBlobs[idx] = record;
+    else {
+      store.mediaBlobs.unshift(record);
+      if (store.mediaBlobs.length > 100) store.mediaBlobs = store.mediaBlobs.slice(0, 100);
+    }
+    saveLocalStore(store);
+
+    return `/api/media/${id}`;
+  },
+
+  async getMediaBlob(id: string): Promise<{ id: string; name: string; mimeType: string; dataBase64: string } | null> {
+    if (!id) return null;
+    const rows = await queryDb<any>("SELECT data FROM avora_cms_content WHERE type = 'media_blob' AND id = ? LIMIT 1", [id]);
+    if (rows && rows.length > 0) {
+      try {
+        return JSON.parse(rows[0].data);
+      } catch (e) {
+        console.error('[DB] Failed parsing media_blob:', e);
+      }
+    }
+    const store = loadLocalStore();
+    const local = store.mediaBlobs?.find((m) => m.id === id);
+    return local || null;
+  },
+
+  // --- AI Auto-Post Scheduler Config & Lock ---
+  async getAISchedulerConfig(): Promise<AISchedulerConfig> {
+    const defaults: AISchedulerConfig = {
+      enabled: false,
+      frequency: 'daily',
+      dailyTimeUtc: '09:00',
+      autoPublishLive: true,
+      defaultCategory: 'Artificial Intelligence',
+      defaultInstructions: '',
+      fallbackTopics: [
+        'How Autonomous AI Agents Reduce Enterprise Cloud Infrastructure Costs',
+        'Zero-Downtime MariaDB & Distributed Storage Architectures for High-Growth SaaS',
+        'Production RAG Pipelines with Strict Role-Based Access Governance',
+        'Modernizing Legacy ERP Backends with Event-Driven TypeScript Microservices',
+        'Enterprise Cybersecurity & Zero-Trust API Gateways in 2027',
+        'Cross-Platform Mobile Engineering: Edge AI & Offline Sync Patterns',
+      ],
+      queue: [],
+      updatedAt: new Date().toISOString(),
+    };
+
+    const rows = await queryDb<any>("SELECT data FROM avora_cms_content WHERE type = 'ai_scheduler' AND id = 'ai-scheduler-config' LIMIT 1");
+    if (rows && rows.length > 0) {
+      try {
+        const parsed = JSON.parse(rows[0].data);
+        return { ...defaults, ...parsed, queue: Array.isArray(parsed.queue) ? parsed.queue : [], fallbackTopics: Array.isArray(parsed.fallbackTopics) && parsed.fallbackTopics.length > 0 ? parsed.fallbackTopics : defaults.fallbackTopics };
+      } catch (e) {
+        console.error('[DB] Error parsing ai_scheduler config:', e);
+      }
+    }
+    const store = loadLocalStore();
+    if (store.aiScheduler) {
+      return {
+        ...defaults,
+        ...store.aiScheduler,
+        queue: Array.isArray(store.aiScheduler.queue) ? store.aiScheduler.queue : [],
+        fallbackTopics: Array.isArray(store.aiScheduler.fallbackTopics) && store.aiScheduler.fallbackTopics.length > 0 ? store.aiScheduler.fallbackTopics : defaults.fallbackTopics,
+      };
+    }
+    return defaults;
+  },
+
+  async saveAISchedulerConfig(cfg: AISchedulerConfig): Promise<AISchedulerConfig> {
+    const next: AISchedulerConfig = { ...cfg, updatedAt: new Date().toISOString() };
+    await queryDb(
+      `
+      INSERT INTO avora_cms_content (id, type, slug, data)
+      VALUES ('ai-scheduler-config', 'ai_scheduler', 'ai-scheduler-config', ?)
+      ON DUPLICATE KEY UPDATE data = VALUES(data), updatedAt = NOW()
+    `,
+      [JSON.stringify(next)]
+    );
+    const store = loadLocalStore();
+    store.aiScheduler = next;
+    saveLocalStore(store);
+    return next;
+  },
+
+  async tryAcquireSchedulerLock(ttlMs = 120000): Promise<boolean> {
+    const now = Date.now();
+    const lockId = 'ai-scheduler-lock';
+    const rows = await queryDb<any>("SELECT data FROM avora_cms_content WHERE type = 'system_meta' AND id = ? LIMIT 1", [lockId]);
+    if (rows && rows.length > 0) {
+      try {
+        const current = JSON.parse(rows[0].data);
+        if (current && typeof current.expiresAt === 'number' && current.expiresAt > now) {
+          return false;
+        }
+      } catch {
+        // overwrite corrupt lock
+      }
+    }
+    const lockPayload = JSON.stringify({ acquiredAt: now, expiresAt: now + ttlMs });
+    await queryDb(
+      `
+      INSERT INTO avora_cms_content (id, type, slug, data)
+      VALUES (?, 'system_meta', ?, ?)
+      ON DUPLICATE KEY UPDATE data = VALUES(data), updatedAt = NOW()
+    `,
+      [lockId, lockId, lockPayload]
+    );
+    return true;
+  },
+
+  async releaseSchedulerLock(): Promise<void> {
+    await queryDb("DELETE FROM avora_cms_content WHERE type = 'system_meta' AND id = 'ai-scheduler-lock'");
   },
 };
 

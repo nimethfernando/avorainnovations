@@ -7,8 +7,11 @@ import {
   AIGeneratedBlogDraft,
   AIGeneratedImage,
   AIProvider,
+  AIQnAAnswerItem,
+  AIQnAQuestion,
   AI_PROVIDER_PRESETS,
   BLOG_CATEGORIES,
+  ProviderCredentialRecord,
 } from './ai-types';
 import { slugify } from './utils';
 
@@ -80,6 +83,68 @@ function normalizeCustomBaseUrl(url?: string): string {
   return clean || 'https://api.openai.com/v1';
 }
 
+export interface ResolvedProviderTarget {
+  provider: AIProvider;
+  apiKey: string;
+  textModel: string;
+  imageModel: string;
+  customBaseUrl?: string;
+}
+
+/**
+ * Resolves configured credentials in failover order: Primary -> Explicit Backup -> Any other configured provider.
+ * Supports both legacy single-provider AIConfig and dual/multi-provider credential maps.
+ */
+export function resolveProviderQueue(config: AIConfig | null): ResolvedProviderTarget[] {
+  if (!config) return [];
+
+  const map: Partial<Record<AIProvider, ProviderCredentialRecord>> = {
+    ...(config.credentials || {}),
+  };
+
+  if (config.provider && config.encryptedApiKey && !map[config.provider]?.encryptedApiKey) {
+    map[config.provider] = {
+      provider: config.provider,
+      encryptedApiKey: config.encryptedApiKey,
+      maskedKey: config.maskedKey || maskApiKey(decryptSecret(config.encryptedApiKey)),
+      textModel: config.textModel || getProviderPreset(config.provider).defaultTextModel,
+      imageModel: config.imageModel || getProviderPreset(config.provider).defaultImageModel,
+      customBaseUrl: config.customBaseUrl,
+    };
+  }
+
+  const order: AIProvider[] = [];
+  const pushOrder = (p?: AIProvider | null) => {
+    if (p && !order.includes(p)) order.push(p);
+  };
+
+  pushOrder(config.primaryProvider || config.provider);
+  pushOrder(config.backupProvider);
+  // Ensure OpenAI <-> Gemini failover pair is automatically checked even if backupProvider wasn't explicitly set
+  pushOrder('openai');
+  pushOrder('gemini');
+  pushOrder('openrouter');
+  pushOrder('custom');
+
+  const resolved: ResolvedProviderTarget[] = [];
+  for (const prov of order) {
+    const rec = map[prov];
+    if (!rec?.encryptedApiKey) continue;
+    const key = decryptSecret(rec.encryptedApiKey);
+    if (!key) continue;
+    const preset = getProviderPreset(prov);
+    resolved.push({
+      provider: prov,
+      apiKey: key,
+      textModel: (rec.textModel || preset.defaultTextModel).trim(),
+      imageModel: (rec.imageModel || preset.defaultImageModel).trim(),
+      customBaseUrl: rec.customBaseUrl,
+    });
+  }
+
+  return resolved;
+}
+
 /**
  * Validates an API key against the chosen provider and discovers available text & image models.
  */
@@ -130,11 +195,7 @@ export async function testAndDiscoverModels(
         const displayName = m.displayName ? `${m.displayName} (${id})` : id;
         const lower = id.toLowerCase();
 
-        // Detect image generation models
-        if (
-          lower.includes('image') ||
-          lower.includes('imagen')
-        ) {
+        if (lower.includes('image') || lower.includes('imagen')) {
           if (
             methods.includes('generateContent') ||
             methods.includes('predict') ||
@@ -145,7 +206,6 @@ export async function testAndDiscoverModels(
           continue;
         }
 
-        // Detect text / multimodal chat models
         if (
           methods.includes('generateContent') &&
           lower.startsWith('gemini') &&
@@ -158,7 +218,6 @@ export async function testAndDiscoverModels(
         }
       }
 
-      // Sort preferred active Gemini models to the top, deprioritizing retired/legacy variants
       const scoreText = (id: string) => {
         const l = id.toLowerCase();
         if (l.includes('argon') || l.includes('1.0') || l.includes('1.5')) return 10;
@@ -241,7 +300,6 @@ export async function testAndDiscoverModels(
         .filter((id) => id.includes('gpt-image') || id.startsWith('dall-e'))
         .map((id) => ({ id, label: id }));
 
-      // Merge presets first so familiar defaults stay visible
       const mergeUnique = (
         base: Array<{ id: string; label: string }>,
         extra: Array<{ id: string; label: string }>
@@ -297,7 +355,6 @@ export async function testAndDiscoverModels(
       };
     }
 
-    // Custom OpenAI-compatible provider
     const baseUrl = normalizeCustomBaseUrl(customBaseUrl);
     const res = await fetch(`${baseUrl}/models`, {
       method: 'GET',
@@ -337,10 +394,6 @@ export async function testAndDiscoverModels(
   }
 }
 
-/**
- * Extracts a recommended replacement model ID if Google's error text says e.g.
- * "Please update your code to use models/gemini-4-carbon".
- */
 function extractSuggestedGeminiModel(errorMessage: string): string | null {
   if (!errorMessage) return null;
   const match = errorMessage.match(/use\s+(?:models\/)?(gemini-[a-zA-Z0-9._-]+|imagen-[a-zA-Z0-9._-]+)/i);
@@ -362,21 +415,21 @@ function isGeminiModelUnavailableError(status: number, errorMessage: string): bo
 }
 
 /**
- * Low-level unified text completion call across Gemini, OpenAI, OpenRouter, and Custom providers.
+ * Low-level text completion call against a single resolved provider target.
  */
-async function callTextLLM(params: {
-  config: AIConfig;
-  apiKey: string;
+async function callSingleTargetTextLLM(params: {
+  target: ResolvedProviderTarget;
   systemPrompt: string;
   messages: Array<{ role: 'user' | 'assistant'; content: string }>;
   jsonMode?: boolean;
   temperature?: number;
-}): Promise<{ text: string; modelUsed: string }> {
-  const { config, apiKey, systemPrompt, messages, jsonMode = false, temperature = 0.7 } = params;
-  const preset = getProviderPreset(config.provider);
-  const model = (config.textModel || preset.defaultTextModel).trim();
+}): Promise<{ text: string; modelUsed: string; providerUsed: AIProvider }> {
+  const { target, systemPrompt, messages, jsonMode = false, temperature = 0.7 } = params;
+  const { provider, apiKey, customBaseUrl } = target;
+  const preset = getProviderPreset(provider);
+  const model = (target.textModel || preset.defaultTextModel).trim();
 
-  if (config.provider === 'gemini') {
+  if (provider === 'gemini') {
     const geminiContents = messages.map((m) => ({
       role: m.role === 'assistant' ? 'model' : 'user',
       parts: [{ text: m.content }],
@@ -414,7 +467,6 @@ async function callTextLLM(params: {
     let result = await callGeminiModel(model);
     let errMsg = String(result.data?.error?.message || '');
 
-    // Smart self-healing fallback loop whenever a Gemini model is retired/unavailable
     if (!result.ok && isGeminiModelUnavailableError(result.status, errMsg)) {
       const queue: string[] = [];
       const enqueue = (candidate?: string | null) => {
@@ -425,16 +477,13 @@ async function callTextLLM(params: {
         }
       };
 
-      // 1. Prioritize Google's own suggested replacement from the error text (e.g. models/gemini-4-carbon)
       enqueue(extractSuggestedGeminiModel(errMsg));
 
-      // 2. Discover active models available to this API key
       const discovered = await testAndDiscoverModels('gemini', apiKey);
       for (const m of discovered.textModels) {
         enqueue(m.id);
       }
 
-      // 3. Curated active fallbacks
       for (const fallback of [
         'gemini-4-carbon',
         'gemini-4-neon',
@@ -460,7 +509,6 @@ async function callTextLLM(params: {
         if (!isGeminiModelUnavailableError(result.status, errMsg)) {
           break;
         }
-        // If this error also suggests a specific replacement model, try it next!
         const hinted = extractSuggestedGeminiModel(errMsg);
         if (hinted && !tried.has(hinted)) {
           queue.unshift(hinted);
@@ -484,27 +532,27 @@ async function callTextLLM(params: {
       const blockReason = result.data?.promptFeedback?.blockReason || result.data?.candidates?.[0]?.finishReason;
       throw new Error(
         blockReason
-          ? `Gemini did not return text (reason: ${blockReason}). Please try rephrasing your prompt.`
+          ? `Gemini did not return text (reason: ${blockReason}).`
           : 'Gemini returned an empty response.'
       );
     }
 
-    return { text, modelUsed: result.targetModel };
+    return { text, modelUsed: result.targetModel, providerUsed: 'gemini' };
   }
 
   // OpenAI, OpenRouter, and Custom OpenAI-compatible endpoints
   const baseUrl =
-    config.provider === 'openai'
+    provider === 'openai'
       ? 'https://api.openai.com/v1'
-      : config.provider === 'openrouter'
+      : provider === 'openrouter'
       ? 'https://openrouter.ai/api/v1'
-      : normalizeCustomBaseUrl(config.customBaseUrl);
+      : normalizeCustomBaseUrl(customBaseUrl);
 
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     Authorization: `Bearer ${apiKey}`,
   };
-  if (config.provider === 'openrouter') {
+  if (provider === 'openrouter') {
     headers['HTTP-Referer'] = process.env.NEXT_PUBLIC_APP_URL || 'https://avorainnovations.com';
     headers['X-Title'] = 'AVORA Innovations Admin AI Studio';
   }
@@ -518,7 +566,7 @@ async function callTextLLM(params: {
     ],
   };
 
-  if (jsonMode && (config.provider === 'openai' || config.provider === 'openrouter')) {
+  if (jsonMode && (provider === 'openai' || provider === 'openrouter')) {
     chatPayload.response_format = { type: 'json_object' };
   }
 
@@ -529,7 +577,7 @@ async function callTextLLM(params: {
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    throw new Error(data?.error?.message || `AI Provider error (HTTP ${res.status})`);
+    throw new Error(data?.error?.message || `${provider.toUpperCase()} error (HTTP ${res.status})`);
   }
 
   const text = String(data?.choices?.[0]?.message?.content || '').trim();
@@ -537,13 +585,43 @@ async function callTextLLM(params: {
     throw new Error('The AI model returned an empty response.');
   }
 
-  return { text, modelUsed: data?.model || model };
+  return { text, modelUsed: data?.model || model, providerUsed: provider };
 }
 
 /**
- * Converts previous AIChatMessage items into compact LLM history turns so multi-turn
- * chat preserves awareness of prior generated blogs and images without bloating tokens.
+ * Dual-AI failover wrapper: tries Primary provider first, automatically falls back to Backup provider.
  */
+async function callTextWithFailover(params: {
+  config: AIConfig | null;
+  systemPrompt: string;
+  messages: Array<{ role: 'user' | 'assistant'; content: string }>;
+  jsonMode?: boolean;
+  temperature?: number;
+}): Promise<{ text: string; modelUsed: string; providerUsed: AIProvider }> {
+  const queue = resolveProviderQueue(params.config);
+  if (queue.length === 0) {
+    throw new Error('NO_AI_KEYS_CONFIGURED');
+  }
+
+  let lastError: Error | null = null;
+  for (const target of queue) {
+    try {
+      return await callSingleTargetTextLLM({
+        target,
+        systemPrompt: params.systemPrompt,
+        messages: params.messages,
+        jsonMode: params.jsonMode,
+        temperature: params.temperature,
+      });
+    } catch (err: any) {
+      console.warn(`[AI Failover] ${target.provider} failed (${err?.message}), trying next provider...`);
+      lastError = err;
+    }
+  }
+
+  throw lastError || new Error('All configured AI providers failed.');
+}
+
 function buildContextMessages(
   history: AIChatMessage[],
   nextUserPrompt: string
@@ -569,32 +647,153 @@ function buildContextMessages(
 }
 
 /**
- * General AI Chat response for brainstorming, outlines, SEO ideas, and editorial guidance.
+ * Cleans casual prompt wrappers like "Write a blog about..." into a sharp subject title.
  */
-export async function generateChatReply(
-  config: AIConfig,
-  history: AIChatMessage[],
-  userPrompt: string
-): Promise<{ reply: string; modelUsed: string }> {
-  const apiKey = decryptSecret(config.encryptedApiKey);
-  if (!apiKey) throw new Error('AI API key is missing or could not be decrypted. Please reconfigure your key.');
+export function extractCleanTopic(rawInput: string): string {
+  let clean = (rawInput || '').replace(/\s+/g, ' ').trim();
+  const patterns = [
+    /^(?:please\s+)?(?:can\s+you\s+|could\s+you\s+|i\s+want\s+to\s+|help\s+me\s+)?(?:write|create|generate|draft|publish|make)\s+(?:me\s+)?(?:a|an)?\s*(?:detailed\s+|comprehensive\s+|seo\s+|technical\s+)?(?:blog\s*post|blog|article|post|guide|paper)?\s*(?:about|on|regarding|explaining|covering|for)?\s*[:,-]?\s*/i,
+    /^(?:topic|subject|title)\s*[:,-]\s*/i,
+  ];
+  for (const rx of patterns) {
+    clean = clean.replace(rx, '').trim();
+  }
+  clean = clean.replace(/[.?!]+$/, '').trim();
+  if (!clean) clean = (rawInput || 'Enterprise Digital Engineering').trim();
+  // Capitalize first character if lowercase
+  return clean.charAt(0).toUpperCase() + clean.slice(1);
+}
 
-  const systemPrompt = `You are the AVORA Innovations Executive AI Editorial & Engineering Assistant inside the AVORA CMS Admin Portal.
-Help the admin brainstorm blog topics, refine technical outlines, craft SEO titles/hashtags, write marketing copy, and plan visuals for AVORA Innovations (an Enterprise AI, Cloud, Mobile, and Digital Product Engineering firm).
-Brand tone: ${config.brandTone || 'Authoritative, clear, modern enterprise engineering'}.
-Be concise, actionable, and well-structured. Use clear headings and bullet points when helpful.`;
+/**
+ * Strips messy AI markdown stars (**), underscores (__), fenced backticks, and robotic filler phrases
+ * while preserving clean semantic HTML structure.
+ */
+export function sanitizeHumanHtml(raw: string): string {
+  if (!raw) return '<p>No content generated.</p>';
 
-  const messages = buildContextMessages(history, userPrompt);
-  const { text, modelUsed } = await callTextLLM({
-    config,
-    apiKey,
-    systemPrompt,
-    messages,
-    jsonMode: false,
-    temperature: 0.7,
+  let out = raw
+    .trim()
+    .replace(/^```(?:html|markdown|md)?\s*/gi, '')
+    .replace(/\s*```$/gi, '')
+    .trim();
+
+  // If pure plain text / markdown (no block HTML tags), convert markdown headings/lists to clean HTML first
+  if (!/<(h2|h3|p|ul|ol|div|section|blockquote|article)\b/i.test(out)) {
+    const lines = out.split(/\r?\n/);
+    const htmlParts: string[] = [];
+    let inList = false;
+
+    for (const rawLine of lines) {
+      const line = rawLine.trim();
+      if (!line) {
+        if (inList) {
+          htmlParts.push('</ul>');
+          inList = false;
+        }
+        continue;
+      }
+      if (line.startsWith('### ')) {
+        if (inList) {
+          htmlParts.push('</ul>');
+          inList = false;
+        }
+        htmlParts.push(`<h3>${line.slice(4)}</h3>`);
+      } else if (line.startsWith('## ')) {
+        if (inList) {
+          htmlParts.push('</ul>');
+          inList = false;
+        }
+        htmlParts.push(`<h2>${line.slice(3)}</h2>`);
+      } else if (line.startsWith('# ')) {
+        if (inList) {
+          htmlParts.push('</ul>');
+          inList = false;
+        }
+        htmlParts.push(`<h2>${line.slice(2)}</h2>`);
+      } else if (/^[-*•]\s+/.test(line)) {
+        if (!inList) {
+          htmlParts.push('<ul>');
+          inList = true;
+        }
+        htmlParts.push(`<li>${line.replace(/^[-*•]\s+/, '')}</li>`);
+      } else {
+        if (inList) {
+          htmlParts.push('</ul>');
+          inList = false;
+        }
+        htmlParts.push(`<p>${line}</p>`);
+      }
+    }
+    if (inList) htmlParts.push('</ul>');
+    out = htmlParts.join('\n');
+  }
+
+  // Convert intentional **bold** pairs to <strong> and __italic__ cleanly, then strip any stray markdown chars
+  out = out
+    .replace(/\*\*([^*\n]{1,200}?)\*\*/g, '<strong>$1</strong>')
+    .replace(/__([^_\n]{1,200}?)__/g, '<strong>$1</strong>')
+    // Strip remaining orphan asterisks/double-underscores & inline backticks outside <pre><code>
+    .replace(/```[\s\S]*?```/g, (block) => block.replace(/```(?:[a-z]+\s*)?/gi, '').replace(/```/g, ''))
+    .replace(/`([^`\n]{1,120}?)`/g, '$1')
+    .replace(/`+/g, '')
+    .replace(/\*\*/g, '')
+    .replace(/__/g, '')
+    // Strip leftover H1 tags inside article body (since page layout renders H1)
+    .replace(/<h1\b[^>]*>([\s\S]*?)<\/h1>/gi, '<h2>$1</h2>')
+    // Soften overly robotic AI opening clichés
+    .replace(
+      /\bIn today'?s (?:fast-paced|rapidly evolving|ever-changing|dynamic) (?:digital|technological|business) (?:landscape|world|era),?\s*/gi,
+      ''
+    )
+    .replace(/\bDelving into the realm of\b/gi, 'Exploring');
+
+  return out.trim();
+}
+
+export function injectKeyTakeawaysHtml(contentHtml: string, takeaways?: string[]): string {
+  const cleanHtml = (contentHtml || '')
+    .replace(/<section[^>]*data-avora-takeaways="true"[^>]*>[\s\S]*?<\/section>\s*/gi, '')
+    .trim();
+
+  const items = (takeaways || []).map((t) => String(t).replace(/^[-•*]\s*/, '').trim()).filter(Boolean);
+  if (items.length === 0) return cleanHtml;
+
+  const listHtml = items
+    .map((item) => `<li>${item.replace(/</g, '&lt;').replace(/>/g, '&gt;')}</li>`)
+    .join('');
+
+  const takeawaysBlock = `<section class="avora-takeaways" data-avora-takeaways="true">
+  <h3>Executive Key Takeaways</h3>
+  <ul>${listHtml}</ul>
+</section>`;
+
+  return `${takeawaysBlock}\n${cleanHtml}`;
+}
+
+export function extractKeyTakeawaysFromHtml(contentHtml: string): string[] {
+  const match = (contentHtml || '').match(
+    /<section[^>]*data-avora-takeaways="true"[^>]*>([\s\S]*?)<\/section>/i
+  );
+  if (!match) return [];
+  const items: string[] = [];
+  const liRegex = /<li[^>]*>([\s\S]*?)<\/li>/gi;
+  let m: RegExpExecArray | null;
+  while ((m = liRegex.exec(match[1])) !== null) {
+    const clean = m[1].replace(/<[^>]+>/g, '').trim();
+    if (clean) items.push(clean);
+  }
+  return items;
+}
+
+/**
+ * Generates an on-the-fly custom SVG cover banner URL served cleanly with HTTP 200.
+ */
+export function buildFallbackBannerUrl(title: string, category?: string): string {
+  const params = new URLSearchParams({
+    title: (title || 'AVORA Engineering Briefing').slice(0, 110),
+    category: (category || 'Artificial Intelligence').slice(0, 40),
   });
-
-  return { reply: text, modelUsed };
+  return `/api/blog-banner?${params.toString()}`;
 }
 
 function extractJsonObject(raw: string): Record<string, any> | null {
@@ -620,61 +819,123 @@ function extractJsonObject(raw: string): Record<string, any> | null {
   }
 }
 
-function ensureHtmlContent(content: string): string {
-  const trimmed = (content || '').trim();
-  if (!trimmed) return '<p>No content generated.</p>';
-  // If already contains block HTML tags, return as-is
-  if (/<(h2|h3|p|ul|ol|div|section|blockquote|article)\b/i.test(trimmed)) {
-    return trimmed;
+function inferCategory(topic: string, requested?: string): string {
+  if (requested && BLOG_CATEGORIES.includes(requested)) return requested;
+  const lower = topic.toLowerCase();
+  if (/cloud|mariadb|postgres|sql|kubernetes|aws|azure|devops|infra/.test(lower)) {
+    return 'Database & Cloud';
   }
-  // Lightweight Markdown-to-HTML fallback
-  const lines = trimmed.split(/\r?\n/);
-  const htmlParts: string[] = [];
-  let inList = false;
+  if (/mobile|ios|android|flutter|react native|iot|edge/.test(lower)) {
+    return 'Mobile & IoT';
+  }
+  if (/ai|agent|llm|rag|ml|neural|machine learning|generative|gpt|gemini/.test(lower)) {
+    return 'Artificial Intelligence';
+  }
+  return 'Engineering';
+}
 
-  for (const rawLine of lines) {
-    const line = rawLine.trim();
-    if (!line) {
-      if (inList) {
-        htmlParts.push('</ul>');
-        inList = false;
-      }
-      continue;
-    }
-    if (line.startsWith('### ')) {
-      if (inList) {
-        htmlParts.push('</ul>');
-        inList = false;
-      }
-      htmlParts.push(`<h3>${line.slice(4)}</h3>`);
-    } else if (line.startsWith('## ')) {
-      if (inList) {
-        htmlParts.push('</ul>');
-        inList = false;
-      }
-      htmlParts.push(`<h2>${line.slice(3)}</h2>`);
-    } else if (line.startsWith('# ')) {
-      if (inList) {
-        htmlParts.push('</ul>');
-        inList = false;
-      }
-      htmlParts.push(`<h2>${line.slice(2)}</h2>`);
-    } else if (line.startsWith('- ') || line.startsWith('* ')) {
-      if (!inList) {
-        htmlParts.push('<ul>');
-        inList = true;
-      }
-      htmlParts.push(`<li>${line.slice(2).replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')}</li>`);
-    } else {
-      if (inList) {
-        htmlParts.push('</ul>');
-        inList = false;
-      }
-      htmlParts.push(`<p>${line.replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')}</p>`);
-    }
+/**
+ * Built-in safety-net editorial writer when no API keys are entered or all AI providers fail.
+ * Produces a structured, human-readable AVORA article with zero errors or crashes.
+ */
+export function generateBuiltInBlogDraft(
+  rawTopic: string,
+  options: BlogGenerationOptions = {},
+  recentPosts: Array<{ title: string; slug: string }> = []
+): AIGeneratedBlogDraft {
+  const cleanTopic = extractCleanTopic(rawTopic);
+  const category = inferCategory(cleanTopic, options.category);
+  const authorName = options.authorName || 'Avora Engineering';
+  const authorRole = options.authorRole || 'Principal Solutions Architect';
+
+  let title = `${cleanTopic}: Practical Architecture & Implementation Guide`;
+  if (recentPosts.some((p) => p.title.toLowerCase() === title.toLowerCase())) {
+    title = `${cleanTopic} — Enterprise Blueprint & Best Practices`;
   }
-  if (inList) htmlParts.push('</ul>');
-  return htmlParts.join('\n');
+
+  const takeaways = [
+    `Align ${cleanTopic} directly with measurable business outcomes and service-level objectives.`,
+    'Design modular, observable components so teams can iterate safely without disrupting production workloads.',
+    'Establish clear security boundaries, automated validation, and cost monitoring from day one.',
+    'Start with a focused 4-week proof of value before expanding organization-wide.',
+  ];
+
+  const baseBody = `<h2>Why ${cleanTopic} Matters Now</h2>
+<p>Engineering leaders evaluating <strong>${cleanTopic}</strong> often face the same tension: moving quickly to capture business value while keeping architecture maintainable, secure, and predictable at scale. Teams that succeed treat it as a core systems discipline rather than a one-off experiment.</p>
+${options.instructions ? `<p>Focusing specifically on ${extractCleanTopic(options.instructions)}, the highest-leverage gains come from simplifying handoffs between product, data, and infrastructure teams.</p>` : ''}
+
+<h2>Core Architectural Principles</h2>
+<ul>
+  <li><strong>Clear Ownership & Boundaries:</strong> Define explicit API contracts and service responsibilities so teams ship independently.</li>
+  <li><strong>Observability by Default:</strong> Instrument latency, error budgets, and unit economics from the earliest prototype.</li>
+  <li><strong>Resilience & Graceful Fallbacks:</strong> Design every external dependency with timeouts, retries, and deterministic fallback behavior.</li>
+  <li><strong>Zero-Trust Security:</strong> Keep secrets isolated from client bundles, encrypt sensitive state at rest, and enforce least-privilege access.</li>
+</ul>
+
+<h2>Step-by-Step Rollout Strategy</h2>
+<h3>1. Audit Workflows & Bottlenecks</h3>
+<p>Map where manual work, latency, or fragmented tooling currently slow delivery. Establish a baseline for response times, reliability, and operational cost before writing new automation.</p>
+
+<h3>2. Build a Focused Production Pilot</h3>
+<p>Select one high-visibility workflow to validate ${cleanTopic} end-to-end. Use real monitoring, realistic data volumes, and clean rollback paths instead of throwaway demos.</p>
+
+<h3>3. Scale With Automated Guardrails</h3>
+<p>Once metrics confirm value, standardize templates, CI/CD checks, and automated quality reviews so every new capability inherits the same engineering rigor.</p>
+
+<blockquote>High-performing engineering teams do not just adopt new capabilities faster—they build feedback loops that turn every release into durable competitive advantage.</blockquote>
+
+<h2>Partnering With AVORA Innovations</h2>
+<p>If your team is planning an initiative around ${cleanTopic}, AVORA Innovations helps enterprises architect, implement, and scale production-ready systems with full code ownership and measurable ROI.</p>`;
+
+  const content = injectKeyTakeawaysHtml(sanitizeHumanHtml(baseBody), takeaways);
+  const wordCount = content.replace(/<[^>]+>/g, ' ').split(/\s+/).filter(Boolean).length;
+  const readTime = `${Math.max(4, Math.ceil(wordCount / 220))} min read`;
+  const words = cleanTopic
+    .split(/\s+/)
+    .filter((w) => w.length > 3)
+    .slice(0, 4);
+  const tags = Array.from(new Set([category, ...words, 'Enterprise Architecture'])).slice(0, 6);
+
+  return {
+    title,
+    slug: slugify(title) || `avora-article-${Date.now()}`,
+    excerpt: `An engineering blueprint covering practical architecture, rollout steps, and key decisions for ${cleanTopic}.`,
+    content,
+    keyTakeaways: takeaways,
+    category,
+    tags,
+    readTime,
+    authorName,
+    authorRole,
+    coverImage: buildFallbackBannerUrl(title, category),
+    imagePrompt: `Clean modern enterprise technology editorial artwork representing ${cleanTopic}, sleek dark cobalt and cyan architectural light trails, no text or watermarks`,
+    usedFallbackWriter: true,
+  };
+}
+
+/**
+ * General AI Chat response with automatic Primary -> Backup failover.
+ */
+export async function generateChatReply(
+  config: AIConfig,
+  history: AIChatMessage[],
+  userPrompt: string
+): Promise<{ reply: string; modelUsed: string; providerUsed: AIProvider }> {
+  const systemPrompt = `You are the AVORA Innovations Executive AI Editorial & Engineering Assistant inside the AVORA CMS Admin Portal.
+Help the admin brainstorm blog topics, refine technical outlines, craft SEO titles/hashtags, write marketing copy, and plan visuals for AVORA Innovations (an Enterprise AI, Cloud, Mobile, and Digital Product Engineering firm).
+Brand tone: ${config.brandTone || 'Authoritative, clear, modern enterprise engineering'}.
+Be concise, actionable, and well-structured. Avoid cluttered raw markdown asterisks or repetitive filler phrases.`;
+
+  const messages = buildContextMessages(history, userPrompt);
+  const { text, modelUsed, providerUsed } = await callTextWithFailover({
+    config,
+    systemPrompt,
+    messages,
+    jsonMode: false,
+    temperature: 0.7,
+  });
+
+  return { reply: text, modelUsed, providerUsed };
 }
 
 export interface BlogGenerationOptions {
@@ -683,156 +944,208 @@ export interface BlogGenerationOptions {
   length?: 'short' | 'standard' | 'long';
   authorName?: string;
   authorRole?: string;
+  instructions?: string;
+  recentPosts?: Array<{ title: string; slug: string; excerpt?: string }>;
 }
 
 /**
- * Generates a complete, ready-to-publish AVORA Innovations blog article in structured JSON + rich HTML.
+ * Generates a complete, non-repetitive, human-edited blog article with Primary -> Backup -> Built-in Writer failover.
  */
 export async function generateBlogDraft(
-  config: AIConfig,
+  config: AIConfig | null,
   history: AIChatMessage[],
-  userPrompt: string,
+  rawPrompt: string,
   options: BlogGenerationOptions = {}
 ): Promise<{
   assistantMessage: string;
   blogDraft: AIGeneratedBlogDraft;
   modelUsed: string;
+  providerUsed: AIProvider | 'builtin-fallback';
 }> {
-  const apiKey = decryptSecret(config.encryptedApiKey);
-  if (!apiKey) throw new Error('AI API key is missing or could not be decrypted. Please reconfigure your key.');
+  const cleanTopic = extractCleanTopic(rawPrompt);
+  const recentPosts = (options.recentPosts || []).slice(0, 20);
+  const authorName = options.authorName || config?.defaultAuthorName || 'Avora Engineering';
+  const authorRole = options.authorRole || config?.defaultAuthorRole || 'Principal Solutions Architect';
 
   const lengthGuide =
     options.length === 'short'
-      ? 'approximately 450–650 words (crisp executive brief)'
+      ? 'approximately 500–700 words (focused executive brief)'
       : options.length === 'long'
-      ? 'approximately 1,300–1,800 words (comprehensive deep-dive technical article with architecture sections and practical takeaways)'
-      : 'approximately 850–1,150 words (engaging, well-paced engineering article)';
+      ? 'approximately 1,300–1,800 words (comprehensive deep-dive technical guide)'
+      : 'approximately 850–1,200 words (engaging, practical enterprise article)';
 
   const preferredCategory = options.category || 'Auto-select best match';
-  const tone = options.tone || config.brandTone || 'Authoritative, modern enterprise engineering';
-  const authorName = options.authorName || config.defaultAuthorName || 'Avora Engineering';
-  const authorRole = options.authorRole || config.defaultAuthorRole || 'Principal Solutions Architect';
+  const tone = options.tone || config?.brandTone || 'Authoritative, natural human editorial engineering';
 
-  const systemPrompt = `You are the Lead Technical Editor & AI Content Strategist for AVORA Innovations (Enterprise AI, Software Engineering, Cloud Architecture, and Digital Product Studio).
-Your job is to generate a complete, publication-ready blog post formatted for AVORA Innovations' Blog page.
+  const recentTitlesBlock =
+    recentPosts.length > 0
+      ? `\nRECENTLY PUBLISHED ARTICLES (DO NOT REPEAT OR CLOSELY PARAPHRASE ANY OF THESE HEADLINES, HOOKS, OR ANGLES):\n${recentPosts
+          .map((p, i) => `${i + 1}. "${p.title}"`)
+          .join('\n')}`
+      : '';
+
+  const systemPrompt = `You are a Senior Human Technical Editor writing for AVORA Innovations (Enterprise AI, Cloud Engineering, Software Architecture, and Digital Product Studio).
+Write a deeply engaging, natural, non-robotic article tailored for CTOs, engineering leaders, and decision-makers.
 
 STRICT OUTPUT FORMAT:
-Return ONLY a valid JSON object (no markdown fences, no extra prose outside JSON) with these exact keys:
+Return ONLY a valid JSON object with these exact keys (no markdown code fences outside JSON):
 {
-  "title": "Compelling SEO-optimized article headline (55-85 characters)",
+  "title": "Fresh, compelling SEO headline (55-82 characters, never reuse recent headlines)",
   "slug": "url-friendly-lowercase-hyphenated-slug",
-  "excerpt": "Crisp 1-2 sentence executive summary (140-220 characters) displayed on blog cards and meta descriptions.",
+  "excerpt": "Crisp 1-2 sentence executive summary (130-210 characters) for blog cards and SEO descriptions.",
   "category": "One of: Artificial Intelligence, Engineering, Database & Cloud, Mobile & IoT",
+  "keyTakeaways": ["Takeaway 1 (1 concise sentence)", "Takeaway 2", "Takeaway 3", "Takeaway 4"],
   "tags": ["Tag1", "Tag2", "Tag3", "Tag4", "Tag5"],
   "readTime": "e.g. 6 min read",
-  "content": "Full semantic HTML article body using <h2>, <h3>, <p>, <ul>, <li>, <blockquote>, <strong>, and optional <pre><code> blocks. Do NOT include <h1>, <html>, <head>, or <body> tags. Make it rich, authentic, insightful, and ready to publish immediately.",
-  "imagePrompt": "Detailed visual prompt for generating a clean, modern 16:9 editorial hero cover image matching this article. Avoid text overlays or letters inside the image.",
-  "assistantNote": "A short 1-2 sentence confirmation explaining the generated article and inviting the admin to publish, generate a cover image, or request edits."
+  "content": "Full clean HTML body using ONLY semantic HTML tags (<h2>, <h3>, <p>, <ul>, <li>, <blockquote>, <strong>). NEVER write markdown stars (**bold**), __underscores__, or backticks in prose! Do NOT include <h1>, <html>, <head>, or <body>.",
+  "imagePrompt": "Detailed widescreen 16:9 visual artwork prompt matching this article. Absolutely NO text, letters, logos, or watermarks in the image.",
+  "assistantNote": "Short 1-2 sentence confirmation summarizing the generated article."
 }
 
-GUIDELINES:
+QUALITY RULES:
+- Extracted core subject: "${cleanTopic}"
+${options.instructions ? `- Admin special instructions: ${options.instructions}` : ''}
 - Target length: ${lengthGuide}
-- Writing tone: ${tone}
-- Preferred category: ${preferredCategory} (must match one of: ${BLOG_CATEGORIES.join(', ')})
-- Tags must be clean words/phrases WITHOUT leading '#' symbols (4 to 7 relevant tags).
-- Include clear section subheadings (<h2> and <h3>), concrete architectural insights, bullet lists for scannability, a key takeaway <blockquote>, and a concluding call-to-action paragraph relevant to AVORA Innovations.`;
+- Tone: ${tone}
+- Category preference: ${preferredCategory} (must match one of: ${BLOG_CATEGORIES.join(', ')})
+- NO robotic filler ("In today's fast-paced digital landscape", "Delving into", etc.). Write crisp, human sentences with specific engineering insight.
+- NO markdown formatting symbols (**, __, \`) inside HTML strings. Use proper <strong>, <h2>, <h3>, <p>, <ul><li>.
+- Tags must NOT include '#' prefix.${recentTitlesBlock}`;
 
-  const messages = buildContextMessages(
-    history,
-    `Generate a complete publication-ready blog article for AVORA Innovations based on this request:\n\n${userPrompt}`
-  );
+  const promptLine = options.instructions
+    ? `Write a complete original blog article about: "${cleanTopic}". Additional instructions: ${options.instructions}`
+    : `Write a complete original blog article about: "${cleanTopic}"`;
 
-  const { text, modelUsed } = await callTextLLM({
-    config,
-    apiKey,
-    systemPrompt,
-    messages,
-    jsonMode: true,
-    temperature: 0.72,
-  });
+  const messages = buildContextMessages(history, promptLine);
 
-  const parsed = extractJsonObject(text);
+  try {
+    const { text, modelUsed, providerUsed } = await callTextWithFailover({
+      config,
+      systemPrompt,
+      messages,
+      jsonMode: true,
+      temperature: 0.75,
+    });
 
-  if (!parsed || !parsed.title || !parsed.content) {
-    // Graceful fallback if provider returned non-JSON prose
-    const fallbackTitle = userPrompt.length > 75 ? userPrompt.slice(0, 72).trim() + '...' : userPrompt.trim();
-    const html = ensureHtmlContent(text);
-    const wordCount = html.replace(/<[^>]+>/g, ' ').split(/\s+/).filter(Boolean).length;
-    const mins = Math.max(3, Math.ceil(wordCount / 220));
+    const parsed = extractJsonObject(text);
+
+    if (!parsed || !parsed.title || !parsed.content) {
+      // Fallback: if AI returned prose instead of valid JSON, still sanitize cleanly
+      const cleanedHtml = sanitizeHumanHtml(text);
+      const takeaways = [
+        `Practical engineering architecture considerations for ${cleanTopic}.`,
+        'Design systems with observability, security boundaries, and predictable scaling.',
+        'Validate measurable operational impact before broad rollout.',
+      ];
+      const finalHtml = injectKeyTakeawaysHtml(cleanedHtml, takeaways);
+      const wordCount = finalHtml.replace(/<[^>]+>/g, ' ').split(/\s+/).filter(Boolean).length;
+      const category = inferCategory(cleanTopic, options.category);
+
+      return {
+        assistantMessage: `Drafted an original article about "${cleanTopic}".`,
+        blogDraft: {
+          title: cleanTopic,
+          slug: slugify(cleanTopic) || `avora-blog-${Date.now()}`,
+          excerpt: `Practical engineering analysis and production strategies for ${cleanTopic}.`,
+          content: finalHtml,
+          keyTakeaways: takeaways,
+          category,
+          tags: [category, 'Enterprise Engineering', 'Avora Innovations'],
+          readTime: `${Math.max(4, Math.ceil(wordCount / 220))} min read`,
+          authorName,
+          authorRole,
+          coverImage: buildFallbackBannerUrl(cleanTopic, category),
+          imagePrompt: `Modern futuristic widescreen editorial illustration representing ${cleanTopic}, deep navy and cyan lighting, ultra-crisp 16:9 composition, zero text or watermarks`,
+        },
+        modelUsed,
+        providerUsed,
+      };
+    }
+
+    const rawCategory = String(parsed.category || options.category || '').trim();
+    const category = BLOG_CATEGORIES.includes(rawCategory)
+      ? rawCategory
+      : inferCategory(cleanTopic, options.category);
+
+    const takeaways: string[] = Array.isArray(parsed.keyTakeaways)
+      ? parsed.keyTakeaways
+          .map((t: any) => String(t).replace(/\*\*|__|`/g, '').trim())
+          .filter(Boolean)
+          .slice(0, 6)
+      : [];
+
+    const cleanTags: string[] = Array.isArray(parsed.tags)
+      ? parsed.tags
+          .map((t: any) => String(t).replace(/^#|\*\*|`/g, '').trim())
+          .filter(Boolean)
+          .slice(0, 8)
+      : [category, 'Enterprise AI', 'Engineering'];
+
+    const sanitizedBody = sanitizeHumanHtml(String(parsed.content));
+    const finalHtml = injectKeyTakeawaysHtml(sanitizedBody, takeaways);
+    const wordCount = finalHtml.replace(/<[^>]+>/g, ' ').split(/\s+/).filter(Boolean).length;
+    const computedReadTime = `${Math.max(3, Math.ceil(wordCount / 220))} min read`;
+    const title = String(parsed.title).replace(/\*\*|`/g, '').trim() || cleanTopic;
+
     const draft: AIGeneratedBlogDraft = {
-      title: fallbackTitle,
-      slug: slugify(fallbackTitle) || `avora-blog-${Date.now()}`,
-      excerpt: `Technical analysis and engineering insights on ${fallbackTitle}.`,
-      content: html,
-      category: options.category && BLOG_CATEGORIES.includes(options.category) ? options.category : 'Artificial Intelligence',
-      tags: ['AI', 'Enterprise Engineering', 'Avora Innovations'],
-      readTime: `${mins} min read`,
+      title,
+      slug: slugify(String(parsed.slug || title)) || `article-${Date.now()}`,
+      excerpt: String(parsed.excerpt || title).replace(/\*\*|`/g, '').trim(),
+      content: finalHtml,
+      keyTakeaways: takeaways,
+      category,
+      tags: cleanTags.length > 0 ? cleanTags : [category, 'Engineering'],
+      readTime: String(parsed.readTime || computedReadTime).trim(),
       authorName,
       authorRole,
       coverImage: null,
-      imagePrompt: `Modern futuristic editorial banner illustration representing ${fallbackTitle}, sleek dark navy and electric blue lighting, ultra-crisp 16:9 widescreen composition, no text`,
+      imagePrompt: String(
+        parsed.imagePrompt ||
+          `Sleek modern enterprise technology editorial artwork representing ${title}, dark cobalt blue and luminous cyan abstract lighting, widescreen 16:9 composition, no text, no letters, no watermarks`
+      ).trim(),
     };
 
     return {
-      assistantMessage: 'I drafted the article below. You can edit any details, generate a matching hero cover image, or publish it straight to the Blog page.',
+      assistantMessage:
+        String(parsed.assistantNote || '').trim() ||
+        `Generated original article "${draft.title}" (${draft.readTime}) via ${providerUsed.toUpperCase()}.`,
       blogDraft: draft,
       modelUsed,
+      providerUsed,
+    };
+  } catch (err: any) {
+    console.warn('[AI Blog] All providers unavailable, engaging Built-In Fallback Writer:', err?.message);
+    const fallbackDraft = generateBuiltInBlogDraft(rawPrompt, options, recentPosts);
+    return {
+      assistantMessage:
+        err?.message === 'NO_AI_KEYS_CONFIGURED'
+          ? `No AI API key configured yet — generated "${fallbackDraft.title}" cleanly using the built-in editorial writer + custom graphic cover banner.`
+          : `Primary/backup AI providers were temporarily unavailable (${err?.message || 'quota/network'}) — generated "${fallbackDraft.title}" using the built-in safety-net editorial writer.`,
+      blogDraft: fallbackDraft,
+      modelUsed: 'avora-builtin-editorial',
+      providerUsed: 'builtin-fallback',
     };
   }
-
-  const rawCategory = String(parsed.category || options.category || 'Artificial Intelligence').trim();
-  const category = BLOG_CATEGORIES.includes(rawCategory)
-    ? rawCategory
-    : options.category && BLOG_CATEGORIES.includes(options.category)
-    ? options.category
-    : 'Artificial Intelligence';
-
-  const cleanTags: string[] = Array.isArray(parsed.tags)
-    ? parsed.tags
-        .map((t: any) => String(t).replace(/^#/, '').trim())
-        .filter(Boolean)
-        .slice(0, 10)
-    : ['AI', 'Engineering', 'Technology'];
-
-  const htmlContent = ensureHtmlContent(String(parsed.content));
-  const wordCount = htmlContent.replace(/<[^>]+>/g, ' ').split(/\s+/).filter(Boolean).length;
-  const computedReadTime = `${Math.max(3, Math.ceil(wordCount / 220))} min read`;
-
-  const title = String(parsed.title).trim();
-  const draft: AIGeneratedBlogDraft = {
-    title,
-    slug: slugify(String(parsed.slug || title)) || `article-${Date.now()}`,
-    excerpt: String(parsed.excerpt || title).trim(),
-    content: htmlContent,
-    category,
-    tags: cleanTags.length > 0 ? cleanTags : ['AI', 'Engineering'],
-    readTime: String(parsed.readTime || computedReadTime).trim(),
-    authorName,
-    authorRole,
-    coverImage: null,
-    imagePrompt: String(
-      parsed.imagePrompt ||
-        `Modern futuristic editorial banner illustration representing ${title}, sleek dark navy and glowing electric blue lighting, ultra-crisp 16:9 widescreen composition, no text`
-    ).trim(),
-  };
-
-  return {
-    assistantMessage:
-      String(parsed.assistantNote || '').trim() ||
-      `I have generated a complete article titled **"${draft.title}"** (${draft.readTime}). Review it below, generate a cover image if you'd like, or publish it directly to the Blog page.`,
-    blogDraft: draft,
-    modelUsed,
-  };
 }
 
+export type SaveMediaBlobFn = (blob: {
+  id: string;
+  name: string;
+  mimeType: string;
+  dataBase64: string;
+  category?: string;
+}) => Promise<string>;
+
 /**
- * Persists a generated image buffer to public/uploads (or data URL fallback) and registers it in CMS Media Library.
+ * Persists a generated image permanently in the database (/api/media/[id]) + CMS Media Library
+ * so uploaded/generated artwork never disappears on Hostinger server rebuilds.
  */
 async function persistGeneratedImageBuffer(
   buffer: Buffer,
   mimeType: string,
   prompt: string,
-  saveMediaFn: (media: any) => Promise<any>
+  saveMediaFn: (media: any) => Promise<any>,
+  saveMediaBlobFn?: SaveMediaBlobFn
 ): Promise<{ id: string; url: string }> {
   const cleanMime = mimeType.startsWith('image/') ? mimeType : 'image/png';
   const extMap: Record<string, string> = {
@@ -840,12 +1153,36 @@ async function persistGeneratedImageBuffer(
     'image/jpeg': 'jpg',
     'image/jpg': 'jpg',
     'image/webp': 'webp',
+    'image/svg+xml': 'svg',
   };
   const ext = extMap[cleanMime] || 'png';
   const id = `ai-img-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
   const fileName = `${id}.${ext}`;
 
+  const shortName =
+    prompt
+      .replace(/[^a-zA-Z0-9\s-]/g, '')
+      .trim()
+      .slice(0, 48) || 'AI Generated Image';
+
   let publicUrl = '';
+
+  // Priority 1: Store permanently inside MariaDB media_blob table & serve via /api/media/[id]
+  if (saveMediaBlobFn) {
+    try {
+      publicUrl = await saveMediaBlobFn({
+        id,
+        name: `AI: ${shortName}`,
+        mimeType: cleanMime,
+        dataBase64: buffer.toString('base64'),
+        category: 'AI Generated',
+      });
+    } catch (dbErr) {
+      console.warn('[AI Image] DB blob persistence warning:', dbErr);
+    }
+  }
+
+  // Priority 2: Also cache to local public/uploads when disk is writable (fallback if saveMediaBlobFn omitted)
   try {
     const uploadsDir = path.join(process.cwd(), 'public', 'uploads');
     if (!fs.existsSync(uploadsDir)) {
@@ -853,17 +1190,13 @@ async function persistGeneratedImageBuffer(
     }
     const filePath = path.join(uploadsDir, fileName);
     fs.writeFileSync(filePath, buffer);
-    publicUrl = `/uploads/${fileName}`;
+    if (!publicUrl) publicUrl = `/uploads/${fileName}`;
   } catch (fsErr) {
-    console.warn('[AI Image] Filesystem write unavailable, falling back to inline data URL:', fsErr);
-    publicUrl = `data:${cleanMime};base64,${buffer.toString('base64')}`;
+    if (!publicUrl) {
+      console.warn('[AI Image] Filesystem unavailable, using data URL:', fsErr);
+      publicUrl = `data:${cleanMime};base64,${buffer.toString('base64')}`;
+    }
   }
-
-  const shortName =
-    prompt
-      .replace(/[^a-zA-Z0-9\s-]/g, '')
-      .trim()
-      .slice(0, 48) || 'AI Generated Image';
 
   try {
     await saveMediaFn({
@@ -887,32 +1220,27 @@ export interface ImageGenerationOptions {
   style?: string;
 }
 
-/**
- * Generates an image using the configured AI provider and stores it on the server + Media Library.
- */
-export async function generateAndSaveImage(
-  config: AIConfig,
+async function generateImageWithSingleTarget(
+  target: ResolvedProviderTarget,
   rawPrompt: string,
   options: ImageGenerationOptions,
-  saveMediaFn: (media: any) => Promise<any>
+  saveMediaFn: (media: any) => Promise<any>,
+  saveMediaBlobFn?: SaveMediaBlobFn
 ): Promise<{ image: AIGeneratedImage; assistantNote: string; modelUsed: string }> {
-  const apiKey = decryptSecret(config.encryptedApiKey);
-  if (!apiKey) throw new Error('AI API key is missing or could not be decrypted. Please reconfigure your key.');
-
   const aspectRatio = options.aspectRatio || '16:9';
   const style = options.style || 'Modern Tech Editorial';
-  const enhancedPrompt = `${rawPrompt.trim()}. Visual style: ${style}. Aspect ratio framing: ${aspectRatio}. High-resolution, polished, clean composition suitable for an enterprise technology publication.`;
+  const enhancedPrompt = `${rawPrompt.trim()}. Visual style: ${style}. Aspect ratio framing: ${aspectRatio}. High-resolution, polished composition with NO text, NO words, NO letters, NO logos, NO watermarks.`;
 
-  const preset = getProviderPreset(config.provider);
-  const configuredImageModel = (config.imageModel || preset.defaultImageModel).trim();
+  const { provider, apiKey, customBaseUrl } = target;
+  const preset = getProviderPreset(provider);
+  const configuredImageModel = (target.imageModel || preset.defaultImageModel).trim();
 
-  if (config.provider === 'gemini') {
+  if (provider === 'gemini') {
     const attemptGeminiImageModel = async (
       targetModel: string
     ): Promise<{ buffer: Buffer; mimeType: string; caption?: string } | null> => {
       const lower = targetModel.toLowerCase();
 
-      // Path A: Imagen :predict endpoint
       if (lower.includes('imagen')) {
         const res = await fetch(
           `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
@@ -946,7 +1274,6 @@ export async function generateAndSaveImage(
         return null;
       }
 
-      // Path B: Native Gemini multimodal generateContent with IMAGE modality
       const callGenerate = async (includeImageConfig: boolean) => {
         const genConfig: any = {
           responseModalities: ['TEXT', 'IMAGE'],
@@ -972,7 +1299,6 @@ export async function generateAndSaveImage(
       };
 
       let result = await callGenerate(true);
-      // Some older Gemini image models don't accept `imageConfig`; retry cleanly without it
       if (!result.ok && result.status === 400 && JSON.stringify(result.data).includes('imageConfig')) {
         result = await callGenerate(false);
       }
@@ -1009,7 +1335,6 @@ export async function generateAndSaveImage(
       return null;
     };
 
-    // Try configured model first, then dynamically walk Google-suggested + discovered active image models
     const triedImg = new Set<string>();
     const imgQueue: string[] = [configuredImageModel];
     let lastError: Error | null = null;
@@ -1023,30 +1348,6 @@ export async function generateAndSaveImage(
       else imgQueue.push(clean);
     };
 
-    const tryCandidate = async (m: string) => {
-      const out = await attemptGeminiImageModel(m);
-      if (out) {
-        const stored = await persistGeneratedImageBuffer(out.buffer, out.mimeType, rawPrompt, saveMediaFn);
-        const image: AIGeneratedImage = {
-          id: stored.id,
-          url: stored.url,
-          prompt: rawPrompt.trim(),
-          aspectRatio,
-          style,
-          model: m,
-          createdAt: new Date().toISOString(),
-        };
-        return {
-          image,
-          assistantNote:
-            out.caption ||
-            `Generated your ${aspectRatio} image using **${m}** and automatically saved it to the Media Library.`,
-          modelUsed: m,
-        };
-      }
-      return null;
-    };
-
     let attempts = 0;
     while (imgQueue.length > 0 && attempts < 6) {
       const candidate = imgQueue.shift()!;
@@ -1055,8 +1356,31 @@ export async function generateAndSaveImage(
       attempts++;
 
       try {
-        const res = await tryCandidate(candidate);
-        if (res) return res;
+        const out = await attemptGeminiImageModel(candidate);
+        if (out) {
+          const stored = await persistGeneratedImageBuffer(
+            out.buffer,
+            out.mimeType,
+            rawPrompt,
+            saveMediaFn,
+            saveMediaBlobFn
+          );
+          return {
+            image: {
+              id: stored.id,
+              url: stored.url,
+              prompt: rawPrompt.trim(),
+              aspectRatio,
+              style,
+              model: candidate,
+              createdAt: new Date().toISOString(),
+            },
+            assistantNote:
+              out.caption ||
+              `Generated your ${aspectRatio} image using ${candidate} and saved it permanently to the database & Media Library.`,
+            modelUsed: candidate,
+          };
+        }
       } catch (err: any) {
         lastError = err;
         const hinted = extractSuggestedGeminiModel(err?.message || '');
@@ -1080,13 +1404,10 @@ export async function generateAndSaveImage(
       }
     }
 
-    throw new Error(
-      lastError?.message ||
-        'Gemini image generation did not return an image. Check that your Gemini API key has an active image generation model enabled in AI Setup.'
-    );
+    throw lastError || new Error('Gemini image generation did not return an image.');
   }
 
-  if (config.provider === 'openrouter') {
+  if (provider === 'openrouter') {
     const res = await fetch('https://openrouter.ai/api/v1/chat/completions', {
       method: 'POST',
       headers: {
@@ -1115,9 +1436,7 @@ export async function generateAndSaveImage(
         : undefined);
 
     if (!imageUrl) {
-      throw new Error(
-        `Model "${configuredImageModel}" did not return an image. Select an image-capable OpenRouter model in AI Setup.`
-      );
+      throw new Error(`Model "${configuredImageModel}" did not return an image.`);
     }
 
     let buffer: Buffer;
@@ -1134,7 +1453,7 @@ export async function generateAndSaveImage(
       buffer = Buffer.from(await imgRes.arrayBuffer());
     }
 
-    const stored = await persistGeneratedImageBuffer(buffer, mimeType, rawPrompt, saveMediaFn);
+    const stored = await persistGeneratedImageBuffer(buffer, mimeType, rawPrompt, saveMediaFn, saveMediaBlobFn);
     return {
       image: {
         id: stored.id,
@@ -1145,72 +1464,358 @@ export async function generateAndSaveImage(
         model: configuredImageModel,
         createdAt: new Date().toISOString(),
       },
-      assistantNote: `Generated your ${aspectRatio} image via OpenRouter (**${configuredImageModel}**) and saved it to the Media Library.`,
+      assistantNote: `Generated your ${aspectRatio} image via OpenRouter (${configuredImageModel}) and saved it permanently.`,
       modelUsed: configuredImageModel,
     };
   }
 
-  // OpenAI & Custom OpenAI-compatible /images/generations
+  // OpenAI & Custom OpenAI-compatible /images/generations (try configured model, then fallback to dall-e-3 on OpenAI)
   const baseUrl =
-    config.provider === 'openai'
+    provider === 'openai'
       ? 'https://api.openai.com/v1'
-      : normalizeCustomBaseUrl(config.customBaseUrl);
+      : normalizeCustomBaseUrl(customBaseUrl);
 
-  const isGptImage = configuredImageModel.includes('gpt-image');
-  const sizeMap: Record<string, string> = isGptImage
-    ? { '16:9': '1536x1024', '4:3': '1536x1024', '1:1': '1024x1024', '9:16': '1024x1536' }
-    : { '16:9': '1792x1024', '4:3': '1792x1024', '1:1': '1024x1024', '9:16': '1024x1792' };
+  const modelsToTry =
+    provider === 'openai' && configuredImageModel !== 'dall-e-3'
+      ? [configuredImageModel, 'dall-e-3']
+      : [configuredImageModel];
 
-  const body: any = {
-    model: configuredImageModel,
-    prompt: enhancedPrompt,
-    n: 1,
-    size: sizeMap[aspectRatio] || '1024x1024',
-  };
-  if (!isGptImage) {
-    body.response_format = 'b64_json';
+  let lastOpenAiErr: Error | null = null;
+  for (const modelId of modelsToTry) {
+    try {
+      const isGptImage = modelId.includes('gpt-image');
+      const sizeMap: Record<string, string> = isGptImage
+        ? { '16:9': '1536x1024', '4:3': '1536x1024', '1:1': '1024x1024', '9:16': '1024x1536' }
+        : { '16:9': '1792x1024', '4:3': '1792x1024', '1:1': '1024x1024', '9:16': '1024x1792' };
+
+      const body: any = {
+        model: modelId,
+        prompt: enhancedPrompt,
+        n: 1,
+        size: sizeMap[aspectRatio] || '1024x1024',
+      };
+      if (!isGptImage) {
+        body.response_format = 'b64_json';
+      }
+
+      const res = await fetch(`${baseUrl}/images/generations`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${apiKey}`,
+        },
+        body: JSON.stringify(body),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data?.error?.message || `Image generation API error (HTTP ${res.status})`);
+      }
+
+      const item = data?.data?.[0];
+      let buffer: Buffer;
+      let mimeType = 'image/png';
+
+      if (item?.b64_json) {
+        buffer = Buffer.from(item.b64_json, 'base64');
+      } else if (item?.url) {
+        const imgRes = await fetch(item.url);
+        if (!imgRes.ok) throw new Error('Failed to download generated image.');
+        mimeType = imgRes.headers.get('content-type') || 'image/png';
+        buffer = Buffer.from(await imgRes.arrayBuffer());
+      } else {
+        throw new Error('Image provider returned no image payload.');
+      }
+
+      const stored = await persistGeneratedImageBuffer(buffer, mimeType, rawPrompt, saveMediaFn, saveMediaBlobFn);
+      return {
+        image: {
+          id: stored.id,
+          url: stored.url,
+          prompt: rawPrompt.trim(),
+          aspectRatio,
+          style,
+          model: modelId,
+          createdAt: new Date().toISOString(),
+        },
+        assistantNote: `Generated your ${aspectRatio} image using ${modelId} and saved it permanently to the database & Media Library.`,
+        modelUsed: modelId,
+      };
+    } catch (err: any) {
+      lastOpenAiErr = err;
+    }
   }
 
-  const res = await fetch(`${baseUrl}/images/generations`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${apiKey}`,
-    },
-    body: JSON.stringify(body),
-  });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    throw new Error(data?.error?.message || `Image generation API error (HTTP ${res.status})`);
+  throw lastOpenAiErr || new Error('OpenAI image generation failed.');
+}
+
+/**
+ * Generates an image across configured AI providers (Primary -> Backup) and stores permanently in DB.
+ */
+export async function generateAndSaveImage(
+  config: AIConfig | null,
+  rawPrompt: string,
+  options: ImageGenerationOptions,
+  saveMediaFn: (media: any) => Promise<any>,
+  saveMediaBlobFn?: SaveMediaBlobFn
+): Promise<{ image: AIGeneratedImage; assistantNote: string; modelUsed: string; providerUsed: AIProvider }> {
+  const queue = resolveProviderQueue(config);
+  if (queue.length === 0) {
+    throw new Error('No AI API key configured yet. Add a Gemini or OpenAI key in AI Setup.');
   }
 
-  const item = data?.data?.[0];
-  let buffer: Buffer;
-  let mimeType = 'image/png';
-
-  if (item?.b64_json) {
-    buffer = Buffer.from(item.b64_json, 'base64');
-  } else if (item?.url) {
-    const imgRes = await fetch(item.url);
-    if (!imgRes.ok) throw new Error('Failed to download generated image.');
-    mimeType = imgRes.headers.get('content-type') || 'image/png';
-    buffer = Buffer.from(await imgRes.arrayBuffer());
-  } else {
-    throw new Error('Image provider returned no image payload.');
+  let lastError: Error | null = null;
+  for (const target of queue) {
+    try {
+      const res = await generateImageWithSingleTarget(target, rawPrompt, options, saveMediaFn, saveMediaBlobFn);
+      return { ...res, providerUsed: target.provider };
+    } catch (err: any) {
+      console.warn(`[AI Image Failover] ${target.provider} failed (${err?.message}), trying backup...`);
+      lastError = err;
+    }
   }
 
-  const stored = await persistGeneratedImageBuffer(buffer, mimeType, rawPrompt, saveMediaFn);
+  throw lastError || new Error('Image generation failed across configured AI providers.');
+}
+
+/**
+ * Generates bespoke cover artwork for a blog, gracefully falling back to our dynamic SVG graphic banner
+ * (/api/blog-banner) whenever keys are missing or AI image providers are unavailable.
+ */
+export async function generateCoverArtworkWithFallback(params: {
+  config: AIConfig | null;
+  imagePrompt: string;
+  title: string;
+  category: string;
+  style?: string;
+  saveMediaFn: (media: any) => Promise<any>;
+  saveMediaBlobFn?: SaveMediaBlobFn;
+}): Promise<{ url: string; isAiGenerated: boolean; modelUsed?: string; note?: string }> {
+  const { config, imagePrompt, title, category, style, saveMediaFn, saveMediaBlobFn } = params;
+  const queue = resolveProviderQueue(config);
+
+  if (queue.length > 0) {
+    try {
+      const imgRes = await generateAndSaveImage(
+        config,
+        imagePrompt,
+        { aspectRatio: '16:9', style: style || 'Modern Tech Editorial' },
+        saveMediaFn,
+        saveMediaBlobFn
+      );
+      return {
+        url: imgRes.image.url,
+        isAiGenerated: true,
+        modelUsed: imgRes.modelUsed,
+      };
+    } catch (err: any) {
+      console.warn('[Cover Artwork] Falling back to dynamic SVG banner:', err?.message);
+      return {
+        url: buildFallbackBannerUrl(title, category),
+        isAiGenerated: false,
+        note: `AI image provider unavailable (${err?.message || 'error'}) — applied custom AVORA graphic banner.`,
+      };
+    }
+  }
+
   return {
-    image: {
-      id: stored.id,
-      url: stored.url,
-      prompt: rawPrompt.trim(),
-      aspectRatio,
-      style,
-      model: configuredImageModel,
-      createdAt: new Date().toISOString(),
+    url: buildFallbackBannerUrl(title, category),
+    isAiGenerated: false,
+    note: 'No AI image key active — generated custom AVORA graphic cover banner.',
+  };
+}
+
+/**
+ * Q&A Studio Step 1: Generate 6 high-intent customer questions for a chosen subject.
+ */
+export async function generateQnAQuestions(
+  config: AIConfig | null,
+  subject: string
+): Promise<{ questions: AIQnAQuestion[]; providerUsed: AIProvider | 'builtin-fallback'; modelUsed: string }> {
+  const cleanSubject = extractCleanTopic(subject);
+
+  const systemPrompt = `You are a customer research and SEO strategist for AVORA Innovations.
+Given a subject, return 6 specific, high-intent questions enterprise buyers and technical leaders actually search for.
+
+Return ONLY valid JSON:
+{
+  "questions": [
+    { "question": "Clear realistic customer question ending with ?", "searchIntent": "Implementation / Pricing / Security / Architecture / ROI" }
+  ]
+}`;
+
+  try {
+    const { text, modelUsed, providerUsed } = await callTextWithFailover({
+      config,
+      systemPrompt,
+      messages: [{ role: 'user', content: `Generate 6 searchable customer questions about: "${cleanSubject}"` }],
+      jsonMode: true,
+      temperature: 0.7,
+    });
+
+    const parsed = extractJsonObject(text);
+    const list: any[] = Array.isArray(parsed?.questions) ? parsed!.questions : [];
+    const normalized: AIQnAQuestion[] = list
+      .map((item, idx) => ({
+        id: `q-${Date.now()}-${idx}`,
+        question: String(typeof item === 'string' ? item : item?.question || '').trim(),
+        searchIntent: typeof item === 'object' && item?.searchIntent ? String(item.searchIntent) : 'Engineering',
+      }))
+      .filter((q) => q.question.length > 8)
+      .slice(0, 6);
+
+    if (normalized.length > 0) {
+      return { questions: normalized, providerUsed, modelUsed };
+    }
+  } catch (err: any) {
+    console.warn('[AI Q&A Questions] Falling back to built-in questions:', err?.message);
+  }
+
+  // Built-in fallback questions so Q&A Studio always works smoothly
+  const now = Date.now();
+  const fallbackQuestions: AIQnAQuestion[] = [
+    { id: `q-${now}-0`, question: `What makes ${cleanSubject} critical for growing enterprises in 2027?`, searchIntent: 'Strategy' },
+    { id: `q-${now}-1`, question: `How should engineering teams architect ${cleanSubject} for reliability and scale?`, searchIntent: 'Architecture' },
+    { id: `q-${now}-2`, question: `What security and compliance guardrails are required for ${cleanSubject}?`, searchIntent: 'Security' },
+    { id: `q-${now}-3`, question: `How much does it cost and how long does it take to implement ${cleanSubject}?`, searchIntent: 'Timeline & Budget' },
+    { id: `q-${now}-4`, question: `What common mistakes cause ${cleanSubject} initiatives to stall in production?`, searchIntent: 'Risk Mitigation' },
+    { id: `q-${now}-5`, question: `How do enterprises measure ROI and performance after deploying ${cleanSubject}?`, searchIntent: 'ROI & Metrics' },
+  ];
+
+  return {
+    questions: fallbackQuestions,
+    providerUsed: 'builtin-fallback',
+    modelUsed: 'avora-builtin-qna',
+  };
+}
+
+/**
+ * Q&A Studio Step 2: Generate both a crisp Short Answer and a Detailed Answer for a selected question.
+ */
+export async function generateQnAAnswer(
+  config: AIConfig | null,
+  subject: string,
+  question: string
+): Promise<{
+  item: AIQnAAnswerItem;
+  providerUsed: AIProvider | 'builtin-fallback';
+  modelUsed: string;
+}> {
+  const cleanSubject = extractCleanTopic(subject);
+
+  const systemPrompt = `You are a Principal Solutions Architect at AVORA Innovations answering a real customer question clearly and naturally.
+Return ONLY valid JSON:
+{
+  "shortAnswer": "Concise, direct 2-3 sentence executive answer in clean plain prose (no markdown stars).",
+  "detailedAnswer": "Comprehensive 2-3 paragraph answer with practical bullet points written in clean semantic HTML (<p>, <ul>, <li>, <strong>). NEVER include markdown ** stars or backticks."
+}`;
+
+  try {
+    const { text, modelUsed, providerUsed } = await callTextWithFailover({
+      config,
+      systemPrompt,
+      messages: [
+        {
+          role: 'user',
+          content: `Subject context: "${cleanSubject}"\nCustomer Question: "${question}"\nProvide both a short answer and a detailed engineering answer.`,
+        },
+      ],
+      jsonMode: true,
+      temperature: 0.65,
+    });
+
+    const parsed = extractJsonObject(text);
+    if (parsed?.shortAnswer && parsed?.detailedAnswer) {
+      return {
+        item: {
+          id: `qna-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          question,
+          shortAnswer: String(parsed.shortAnswer).replace(/\*\*|__|`/g, '').trim(),
+          detailedAnswer: sanitizeHumanHtml(String(parsed.detailedAnswer)),
+          selectedFormat: 'detailed',
+        },
+        providerUsed,
+        modelUsed,
+      };
+    }
+  } catch (err: any) {
+    console.warn('[AI Q&A Answer] Falling back to built-in answer:', err?.message);
+  }
+
+  return {
+    item: {
+      id: `qna-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      question,
+      shortAnswer: `${cleanSubject} succeeds when teams pair modular engineering boundaries with clear observability, automated guardrails, and measurable service-level objectives from day one.`,
+      detailedAnswer: `<p>When evaluating <strong>${question}</strong> in the context of ${cleanTopicSafe(cleanSubject)}, enterprise teams get the strongest results by breaking rollout into three clear phases.</p>
+<ul>
+  <li><strong>Define Measurable Targets:</strong> Benchmark current latency, manual effort, and infrastructure cost before writing new automation.</li>
+  <li><strong>Enforce Clear Guardrails:</strong> Separate business logic from external model or vendor APIs so fallback paths protect uptime automatically.</li>
+  <li><strong>Iterate in Production:</strong> Ship a focused 4-week pilot, monitor accuracy and unit economics, then scale systematically.</li>
+</ul>`,
+      selectedFormat: 'detailed',
     },
-    assistantNote: `Generated your ${aspectRatio} image using **${configuredImageModel}** and saved it to the Media Library.`,
-    modelUsed: configuredImageModel,
+    providerUsed: 'builtin-fallback',
+    modelUsed: 'avora-builtin-qna',
+  };
+}
+
+function cleanTopicSafe(str: string): string {
+  return str.replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+/**
+ * Bundles multiple favorite Q&As into a polished, publication-ready blog article.
+ */
+export function compileQnAGuideDraft(params: {
+  subject: string;
+  items: AIQnAAnswerItem[];
+  category?: string;
+  authorName?: string;
+  authorRole?: string;
+  coverImage?: string | null;
+}): AIGeneratedBlogDraft {
+  const cleanSubject = extractCleanTopic(params.subject);
+  const category = inferCategory(cleanSubject, params.category);
+  const title = `${cleanSubject}: Complete Q&A & Architecture Guide`;
+  const authorName = params.authorName || 'Avora Engineering';
+  const authorRole = params.authorRole || 'Principal Solutions Architect';
+
+  const takeaways = params.items.slice(0, 4).map((i) => i.shortAnswer);
+
+  const sectionsHtml = params.items
+    .map((item, idx) => {
+      const answerHtml =
+        item.selectedFormat === 'short'
+          ? `<p>${item.shortAnswer}</p>`
+          : item.selectedFormat === 'both'
+          ? `<p><strong>Quick Answer:</strong> ${item.shortAnswer}</p>\n${sanitizeHumanHtml(item.detailedAnswer)}`
+          : sanitizeHumanHtml(item.detailedAnswer);
+      return `<h2>${idx + 1}. ${cleanTopicSafe(item.question)}</h2>\n${answerHtml}`;
+    })
+    .join('\n\n');
+
+  const body = `<p>Technical leaders frequently ask practical, production-focused questions before committing to a roadmap for <strong>${cleanTopicSafe(cleanSubject)}</strong>. Below is a curated field guide addressing the ${params.items.length} most important questions our architects answer during enterprise discovery engagements.</p>
+
+${sectionsHtml}
+
+<h2>Ready to Move Forward With ${cleanTopicSafe(cleanSubject)}?</h2>
+<p>AVORA Innovations partners with engineering teams to turn architectural plans into secure, high-performing production software. Reach out to schedule a 45-minute technical discovery session.</p>`;
+
+  const content = injectKeyTakeawaysHtml(sanitizeHumanHtml(body), takeaways);
+  const wordCount = content.replace(/<[^>]+>/g, ' ').split(/\s+/).filter(Boolean).length;
+
+  return {
+    title,
+    slug: slugify(title) || `avora-qna-guide-${Date.now()}`,
+    excerpt: `Clear, practical answers to ${params.items.length} essential enterprise questions on ${cleanSubject}.`,
+    content,
+    keyTakeaways: takeaways,
+    category,
+    tags: [category, 'FAQ Guide', ...cleanSubject.split(/\s+/).filter((w) => w.length > 3).slice(0, 3)].slice(0, 6),
+    readTime: `${Math.max(4, Math.ceil(wordCount / 220))} min read`,
+    authorName,
+    authorRole,
+    coverImage: params.coverImage || buildFallbackBannerUrl(title, category),
+    imagePrompt: `Clean modern enterprise editorial cover banner representing ${cleanSubject}, dark navy blue aesthetic with glowing geometric network highlights, no text`,
   };
 }

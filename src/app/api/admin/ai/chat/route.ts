@@ -1,11 +1,13 @@
 import { NextResponse } from 'next/server';
 import { requireAdmin } from '@/lib/admin-auth';
 import { db } from '@/lib/db';
-import { AIChatMessage, AIChatMode, AIChatSession } from '@/lib/ai-types';
+import { AIChatMessage, AIChatMode, AIChatSession, AIProvider } from '@/lib/ai-types';
 import {
+  buildFallbackBannerUrl,
   generateAndSaveImage,
   generateBlogDraft,
   generateChatReply,
+  resolveProviderQueue,
 } from '@/lib/ai-provider';
 
 export const dynamic = 'force-dynamic';
@@ -27,16 +29,6 @@ export async function POST(request: Request) {
 
   try {
     const config = await db.getAIConfig();
-    if (!config || !config.encryptedApiKey) {
-      return NextResponse.json(
-        {
-          error: 'No AI API key configured yet. Please add your Gemini or AI provider key first.',
-          needsSetup: true,
-        },
-        { status: 400 }
-      );
-    }
-
     const body = await request.json();
     const prompt = typeof body.prompt === 'string' ? body.prompt.trim() : '';
     const mode: AIChatMode = ['chat', 'blog', 'image'].includes(body.mode) ? body.mode : 'chat';
@@ -45,10 +37,22 @@ export async function POST(request: Request) {
       typeof body.attachToMessageId === 'string' ? body.attachToMessageId : undefined;
     const options = body.options && typeof body.options === 'object' ? body.options : {};
 
+    const hasConfiguredProvider = resolveProviderQueue(config).length > 0;
+    if (!hasConfiguredProvider && mode !== 'blog') {
+      return NextResponse.json(
+        {
+          error: 'No AI API key configured yet. Add an OpenAI or Gemini key first (Blog mode also works with Built-in Writer).',
+          needsSetup: true,
+        },
+        { status: 400 }
+      );
+    }
+
     if (!prompt) {
       return NextResponse.json({ error: 'Please enter a prompt.' }, { status: 400 });
     }
 
+    const activeProvider: AIProvider = config?.primaryProvider || config?.provider || 'gemini';
     const now = new Date().toISOString();
     let session: AIChatSession | null = sessionId ? await db.getAIChatSessionById(sessionId) : null;
 
@@ -56,8 +60,8 @@ export async function POST(request: Request) {
       session = {
         id: `ai-chat-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
         title: deriveSessionTitle(prompt, mode),
-        provider: config.provider,
-        model: mode === 'image' ? config.imageModel : config.textModel,
+        provider: activeProvider,
+        model: mode === 'image' ? config?.imageModel || 'gpt-image-1' : config?.textModel || 'gpt-4o-mini',
         messages: [],
         createdAt: now,
         updatedAt: now,
@@ -76,20 +80,36 @@ export async function POST(request: Request) {
 
     let assistantMessage: AIChatMessage;
 
-    let activeTextModel = config.textModel;
-    let activeImageModel = config.imageModel;
+    let activeTextModel = config?.textModel || 'avora-builtin-writer';
+    let activeImageModel = config?.imageModel || 'gpt-image-1';
     let configHealed = false;
 
     if (mode === 'blog') {
+      const existingBlogs = await db.getAllBlogs();
+      const recentPosts = existingBlogs.slice(0, 20).map((b: any) => ({
+        title: String(b.title || ''),
+        slug: String(b.slug || ''),
+        excerpt: String(b.excerpt || ''),
+      }));
+
       const result = await generateBlogDraft(config, priorMessages, prompt, {
         category: options.category,
         tone: options.tone,
         length: options.length,
         authorName: options.authorName,
         authorRole: options.authorRole,
+        recentPosts,
       });
 
-      if (result.modelUsed && result.modelUsed !== activeTextModel) {
+      result.blogDraft.slug = await db.getUniqueBlogSlug(result.blogDraft.slug);
+
+      if (
+        config &&
+        result.providerUsed !== 'builtin-fallback' &&
+        result.providerUsed === activeProvider &&
+        result.modelUsed &&
+        result.modelUsed !== activeTextModel
+      ) {
         activeTextModel = result.modelUsed;
         configHealed = true;
       }
@@ -100,23 +120,27 @@ export async function POST(request: Request) {
 
       if (customCoverUrl) {
         result.blogDraft.coverImage = customCoverUrl;
-      } else if (options.autoCoverImage && result.blogDraft.imagePrompt) {
+      } else if (options.autoCoverImage && result.blogDraft.imagePrompt && hasConfiguredProvider) {
         try {
           const imgRes = await generateAndSaveImage(
             config,
             result.blogDraft.imagePrompt,
             { aspectRatio: '16:9', style: options.imageStyle || 'Modern Tech Editorial' },
-            (m) => db.saveMedia(m)
+            (m) => db.saveMedia(m),
+            (blob) => db.saveMediaBlob(blob)
           );
           result.blogDraft.coverImage = imgRes.image.url;
-          if (imgRes.modelUsed && imgRes.modelUsed !== activeImageModel) {
+          if (config && imgRes.providerUsed === activeProvider && imgRes.modelUsed && imgRes.modelUsed !== activeImageModel) {
             activeImageModel = imgRes.modelUsed;
             configHealed = true;
           }
         } catch (imgErr: any) {
-          console.warn('[API AI CHAT] Auto cover image failed (blog preserved):', imgErr);
-          coverWarning = `\n\n*(Note: The blog article was generated successfully, but automatic cover image creation encountered an issue: ${imgErr?.message || 'Image model unavailable'}. You can upload an image or retry generating a cover image below.)*`;
+          console.warn('[API AI CHAT] Auto cover image failed (applied fallback SVG banner):', imgErr);
+          result.blogDraft.coverImage = buildFallbackBannerUrl(result.blogDraft.title, result.blogDraft.category);
+          coverWarning = `\n\n*(Note: The blog article was created cleanly, and a custom AVORA graphic cover banner was applied because AI image generation was unavailable: ${imgErr?.message || 'Image model unavailable'}.)*`;
         }
+      } else if (!result.blogDraft.coverImage) {
+        result.blogDraft.coverImage = buildFallbackBannerUrl(result.blogDraft.title, result.blogDraft.category);
       }
 
       assistantMessage = {
@@ -141,10 +165,11 @@ export async function POST(request: Request) {
           aspectRatio: options.aspectRatio || '16:9',
           style: options.style || 'Modern Tech Editorial',
         },
-        (m) => db.saveMedia(m)
+        (m) => db.saveMedia(m),
+        (blob) => db.saveMediaBlob(blob)
       );
 
-      if (imgRes.modelUsed && imgRes.modelUsed !== activeImageModel) {
+      if (config && imgRes.providerUsed === activeProvider && imgRes.modelUsed && imgRes.modelUsed !== activeImageModel) {
         activeImageModel = imgRes.modelUsed;
         configHealed = true;
       }
@@ -174,8 +199,8 @@ export async function POST(request: Request) {
         session.title = deriveSessionTitle(prompt, 'image');
       }
     } else {
-      const chatRes = await generateChatReply(config, priorMessages, prompt);
-      if (chatRes.modelUsed && chatRes.modelUsed !== activeTextModel) {
+      const chatRes = await generateChatReply(config!, priorMessages, prompt);
+      if (config && chatRes.providerUsed === activeProvider && chatRes.modelUsed && chatRes.modelUsed !== activeTextModel) {
         activeTextModel = chatRes.modelUsed;
         configHealed = true;
       }
@@ -194,7 +219,7 @@ export async function POST(request: Request) {
     }
 
     // Persist auto-healed working model IDs so future requests skip deprecated models immediately
-    if (configHealed) {
+    if (config && configHealed) {
       try {
         await db.saveAIConfig({
           ...config,
@@ -208,7 +233,7 @@ export async function POST(request: Request) {
     }
 
     session.messages = [...priorMessages, userMessage, assistantMessage];
-    session.provider = config.provider;
+    session.provider = activeProvider;
     session.model = assistantMessage.model || activeTextModel;
     session.updatedAt = new Date().toISOString();
 

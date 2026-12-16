@@ -1,14 +1,28 @@
 export type AIProvider = 'gemini' | 'openai' | 'openrouter' | 'custom';
 
-export interface AIConfig {
+export interface ProviderCredentialRecord {
   provider: AIProvider;
-  /** Encrypted API key stored at rest in DB */
   encryptedApiKey: string;
-  /** Masked preview safe for UI display (e.g. AIza••••••8f2k) */
   maskedKey: string;
   textModel: string;
   imageModel: string;
   customBaseUrl?: string;
+}
+
+export interface AIConfig {
+  /** Primary active provider (supports legacy single-key fields cleanly) */
+  provider: AIProvider;
+  encryptedApiKey: string;
+  maskedKey: string;
+  textModel: string;
+  imageModel: string;
+  customBaseUrl?: string;
+
+  /** Dual AI configuration: OpenAI + Gemini (or any primary + backup pair) */
+  primaryProvider?: AIProvider;
+  backupProvider?: AIProvider | null;
+  credentials?: Partial<Record<AIProvider, ProviderCredentialRecord>>;
+
   defaultAuthorName?: string;
   defaultAuthorRole?: string;
   brandTone?: string;
@@ -16,13 +30,25 @@ export interface AIConfig {
   updatedBy?: string;
 }
 
-export interface SafeAIConfig {
-  configured: boolean;
+export interface SafeProviderCredential {
   provider: AIProvider;
+  configured: boolean;
   maskedKey: string;
   textModel: string;
   imageModel: string;
   customBaseUrl?: string;
+}
+
+export interface SafeAIConfig {
+  configured: boolean;
+  provider: AIProvider;
+  primaryProvider: AIProvider;
+  backupProvider: AIProvider | null;
+  maskedKey: string;
+  textModel: string;
+  imageModel: string;
+  customBaseUrl?: string;
+  providers: Record<AIProvider, SafeProviderCredential>;
   defaultAuthorName: string;
   defaultAuthorRole: string;
   brandTone: string;
@@ -35,6 +61,7 @@ export interface AIGeneratedBlogDraft {
   slug: string;
   excerpt: string;
   content: string; // Rich semantic HTML rendered on /blog/[slug]
+  keyTakeaways?: string[];
   category: string;
   tags: string[];
   readTime: string;
@@ -45,6 +72,7 @@ export interface AIGeneratedBlogDraft {
   publishedBlogId?: string;
   publishedSlug?: string;
   publishedStatus?: 'published' | 'draft';
+  usedFallbackWriter?: boolean;
 }
 
 export interface AIGeneratedImage {
@@ -91,6 +119,53 @@ export interface AIChatSessionSummary {
   hasBlogs: boolean;
   hasImages: boolean;
   createdAt: string;
+  updatedAt: string;
+}
+
+export interface AIQnAQuestion {
+  id: string;
+  question: string;
+  searchIntent?: string;
+}
+
+export interface AIQnAAnswerItem {
+  id: string;
+  question: string;
+  shortAnswer: string;
+  detailedAnswer: string;
+  selectedFormat: 'short' | 'detailed' | 'both';
+}
+
+export type SchedulerFrequency = 'hourly_6' | 'hourly_12' | 'daily' | 'weekly';
+
+export interface AIScheduledTopic {
+  id: string;
+  topic: string;
+  instructions?: string;
+  category?: string;
+  scheduledFor: string; // ISO timestamp
+  publishImmediately: boolean;
+  status: 'queued' | 'running' | 'completed' | 'failed';
+  publishedBlogId?: string;
+  publishedSlug?: string;
+  lastError?: string;
+  createdAt: string;
+  completedAt?: string;
+}
+
+export interface AISchedulerConfig {
+  enabled: boolean;
+  frequency: SchedulerFrequency;
+  dailyTimeUtc: string; // HH:MM (24h)
+  autoPublishLive: boolean;
+  defaultCategory: string;
+  defaultInstructions: string;
+  fallbackTopics: string[];
+  queue: AIScheduledTopic[];
+  lastRunAt?: string;
+  lastGeneratedTitle?: string;
+  lastGeneratedSlug?: string;
+  lastError?: string;
   updatedAt: string;
 }
 
@@ -202,4 +277,21 @@ export const BLOG_CATEGORIES = [
   'Engineering',
   'Database & Cloud',
   'Mobile & IoT',
+];
+
+export const QUICK_BLOG_SUGGESTIONS: string[] = [
+  'How Autonomous AI Agents Reduce Enterprise Cloud Costs by 40%',
+  'Building Production RAG Pipelines with Strict Data Governance',
+  'Zero-Downtime Database Scaling Strategies for High-Traffic Platforms',
+  'Multi-Cloud Kubernetes Security & Zero-Trust Microservices',
+  'Enterprise Mobile App Architecture: React Native vs Native in 2027',
+  'How Generative AI Accelerates Legacy Software Modernization',
+];
+
+export const QNA_SUBJECT_SUGGESTIONS: string[] = [
+  'Enterprise AI Agents & LLM Deployment',
+  'Cloud Migration, DevOps & Cost Optimization',
+  'Custom Software Architecture & Security Compliance',
+  'Mobile App Development & Cross-Platform Engineering',
+  'Real-Time Analytics & Data Engineering Pipelines',
 ];

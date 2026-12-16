@@ -28,7 +28,24 @@ export async function POST(request: Request) {
       const bytes = await file.arrayBuffer();
       const buffer = Buffer.from(bytes);
 
+      const mediaId = 'media-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6);
+      const mimeType = file.type || 'image/png';
       let publicUrl = '';
+
+      // Primary permanent storage inside MariaDB (survives Hostinger/Vercel redeployments)
+      try {
+        publicUrl = await db.saveMediaBlob({
+          id: mediaId,
+          name: file.name,
+          mimeType,
+          dataBase64: buffer.toString('base64'),
+          category,
+        });
+      } catch (blobErr) {
+        console.warn('[Media Blob Save Warning]:', blobErr);
+      }
+
+      // Mirror to public/uploads as secondary local copy when filesystem is writable
       try {
         const uploadsDir = path.join(process.cwd(), 'public', 'uploads');
         if (!fs.existsSync(uploadsDir)) {
@@ -38,18 +55,18 @@ export async function POST(request: Request) {
         const safeName = Date.now() + '-' + file.name.replace(/[^a-zA-Z0-9.-]/g, '_');
         const filePath = path.join(uploadsDir, safeName);
         fs.writeFileSync(filePath, buffer);
-        publicUrl = `/uploads/${safeName}`;
-      } catch (fsErr) {
-        // Fallback for serverless environments (e.g. Vercel read-only filesystem)
-        const mime = file.type || 'image/png';
-        const base64 = buffer.toString('base64');
-        publicUrl = `data:${mime};base64,${base64}`;
+        if (!publicUrl) publicUrl = `/uploads/${safeName}`;
+      } catch {
+        if (!publicUrl) {
+          publicUrl = `data:${mimeType};base64,${buffer.toString('base64')}`;
+        }
       }
+
       const mediaItem = {
-        id: 'media-' + Date.now(),
+        id: mediaId,
         name: file.name,
         url: publicUrl,
-        type: file.type || 'image/png',
+        type: mimeType,
         size: `${(file.size / 1024).toFixed(1)} KB`,
         category,
         createdAt: new Date().toISOString(),

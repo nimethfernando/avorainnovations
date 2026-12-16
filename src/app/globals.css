@@ -207,5 +207,25 @@ font[style] {
     text-decoration: underline;
     text-underline-offset: 2px;
   }
+  .prose .avora-takeaways {
+    margin: 1.25rem 0 1.75rem;
+    padding: 1.25rem 1.4rem;
+    border-radius: 1rem;
+    border: 1px solid rgba(59, 130, 246, 0.28);
+    background: linear-gradient(135deg, rgba(37, 99, 235, 0.08), rgba(6, 182, 212, 0.06));
+  }
+  .prose .avora-takeaways h3 {
+    margin-top: 0;
+    margin-bottom: 0.65rem;
+    font-size: 0.95rem;
+    font-weight: 800;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--brand-primary);
+  }
+  .prose .avora-takeaways ul {
+    margin: 0 0 0 1.15rem;
+    gap: 0.35rem;
+  }
 }
 

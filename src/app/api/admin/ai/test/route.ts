@@ -23,7 +23,13 @@ export async function POST(request: Request) {
 
     if (!apiKey && body.useSavedKey) {
       const existing = await db.getAIConfig();
-      if (existing?.encryptedApiKey) {
+      const cred = existing?.credentials?.[provider];
+      if (cred?.encryptedApiKey) {
+        apiKey = decryptSecret(cred.encryptedApiKey);
+        if (!customBaseUrl && cred.customBaseUrl) {
+          customBaseUrl = cred.customBaseUrl;
+        }
+      } else if (existing?.encryptedApiKey && existing.provider === provider) {
         apiKey = decryptSecret(existing.encryptedApiKey);
         if (!customBaseUrl && existing.customBaseUrl) {
           customBaseUrl = existing.customBaseUrl;

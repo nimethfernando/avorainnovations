@@ -3,6 +3,11 @@ import { revalidatePath } from 'next/cache';
 import { requireAdmin } from '@/lib/admin-auth';
 import { db } from '@/lib/db';
 import { slugify } from '@/lib/utils';
+import {
+  buildFallbackBannerUrl,
+  injectKeyTakeawaysHtml,
+  sanitizeHumanHtml,
+} from '@/lib/ai-provider';
 
 export const dynamic = 'force-dynamic';
 
@@ -30,6 +35,7 @@ export async function POST(request: Request) {
       sessionId,
       messageId,
       existingBlogId,
+      keyTakeaways,
     } = body;
 
     if (!title || !content) {
@@ -39,28 +45,31 @@ export async function POST(request: Request) {
       );
     }
 
-    let finalSlug = slugify(slug || title) || `avora-article-${Date.now()}`;
-
-    // Avoid accidentally overwriting an unrelated existing blog with the same slug
-    const existingBySlug = await db.getBlogBySlug(finalSlug);
-    if (existingBySlug && (!existingBlogId || existingBySlug.id !== existingBlogId)) {
-      finalSlug = `${finalSlug}-${Date.now().toString().slice(-4)}`;
-    }
+    const baseSlug = slugify(slug || title) || `avora-article-${Date.now()}`;
+    const finalSlug = await db.getUniqueBlogSlug(baseSlug, existingBlogId || undefined);
 
     const publishLive = isPublished !== undefined ? !!isPublished : true;
+    const cleanContent = injectKeyTakeawaysHtml(
+      sanitizeHumanHtml(String(content)),
+      Array.isArray(keyTakeaways) ? keyTakeaways : undefined
+    );
+    const resolvedCategory = String(category || 'Artificial Intelligence').trim();
+    const resolvedCover =
+      (typeof coverImage === 'string' && coverImage.trim()) ||
+      buildFallbackBannerUrl(String(title).trim(), resolvedCategory);
 
     const savePayload: Record<string, any> = {
       slug: finalSlug,
       title: String(title).trim(),
       excerpt: String(excerpt || title).trim(),
-      content: String(content),
-      category: String(category || 'Artificial Intelligence').trim(),
+      content: cleanContent,
+      category: resolvedCategory,
       tags: Array.isArray(tags)
         ? JSON.stringify(tags)
         : typeof tags === 'string'
         ? tags
         : JSON.stringify([]),
-      coverImage: coverImage || null,
+      coverImage: resolvedCover,
       authorName: String(authorName || 'Avora Engineering').trim(),
       authorRole: String(authorRole || 'Principal Solutions Architect').trim(),
       readTime: String(readTime || '6 min read').trim(),

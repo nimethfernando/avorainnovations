@@ -111,18 +111,23 @@ function AISetupContent() {
 
   const handleSelectProvider = (nextProvider: AIProvider) => {
     const preset = AI_PROVIDER_PRESETS.find((p) => p.id === nextProvider) || AI_PROVIDER_PRESETS[0];
+    const savedCred = existingConfig?.providers?.[nextProvider];
     setProvider(nextProvider);
     setTextModelOptions(preset.textModels);
     setImageModelOptions(preset.imageModels);
-    setTextModel(preset.defaultTextModel);
-    setImageModel(preset.defaultImageModel);
-    setUseCustomTextModel(false);
-    setUseCustomImageModel(false);
+    const nextText = savedCred?.textModel || preset.defaultTextModel;
+    const nextImg = savedCred?.imageModel || preset.defaultImageModel;
+    setTextModel(nextText);
+    setImageModel(nextImg);
+    setCustomBaseUrl(savedCred?.customBaseUrl || '');
+    setUseCustomTextModel(!preset.textModels.some((m) => m.id === nextText));
+    setUseCustomImageModel(!preset.imageModels.some((m) => m.id === nextImg));
     setStatusMessage(null);
   };
 
   const canUseSavedKey =
-    !!existingConfig?.configured && existingConfig.provider === provider && !apiKey.trim();
+    !!(existingConfig?.providers?.[provider]?.configured || (existingConfig?.configured && existingConfig.provider === provider)) &&
+    !apiKey.trim();
 
   const handleTestKey = async () => {
     if (!apiKey.trim() && !canUseSavedKey) {
